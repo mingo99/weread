@@ -4,44 +4,95 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import mimetypes
 import os
 import re
 import socket
 import sys
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from typing import TextIO
+from concurrent.futures import ThreadPoolExecutor
 
-WEREAD_ENDPOINT = "https://i.weread.qq.com/api/agent/gateway"
-WEREAD_SKILL_VERSION = "1.0.3"
+from weread_common import (
+    TZ,
+    WEREAD_ENDPOINT,
+    WEREAD_SKILL_VERSION,
+    WeReadClient,
+    build_shelf_groups_by_book_id,
+    clean_text,
+    date_from_timestamp,
+    date_parts,
+    filter_notebooks_by_book_ids,
+    find_cached_file,
+    format_date,
+    format_duration,
+    hash_text,
+    heat_level,
+    list_chunks,
+    load_json,
+    load_reading_bundle,
+    load_reviews_from_raw,
+    note_title,
+    number_or_none,
+    number_or_zero,
+    shelf_book_id_set,
+    text_chunks,
+    timestamp_for_date,
+    total_note_count,
+    truncate,
+    write_json,
+)
+
 NOTION_API = "https://api.notion.com/v1"
 NOTION_VERSION = "2022-06-28"
-TZ = ZoneInfo("Asia/Shanghai")
+NOTION_FILE_UPLOAD_VERSION = "2026-03-11"
+NOTION_REQUEST_TIMEOUT_SECONDS = 25
+NOTION_REQUEST_ATTEMPTS = 6
 OLD_BOOK_NOTES_HEADING = "笔记与划线"
 BOOK_NOTES_MARKER_PREFIX = "WeRead 自动同步内容"
 BOOK_NOTES_END_MARKER = "WeRead 自动同步结束"
 BOOK_NOTES_CALLOUT_COLOR = "blue_background"
-BOOK_NOTES_RENDER_VERSION = "book-body-v3-split-highlights-notes"
-
-
+LEGACY_BOOK_NOTES_CALLOUT_COLORS = {"yellow_background"}
+BOOK_NOTES_RENDER_VERSION = "book-body-v4-split-highlights-thoughts"
 DEFAULT_NOTION_IDS = {
     "books": "5a1ff4b2f629403b8b8cceae547c83f9",
     "notes": "a0431ace3e934b858ef27539f6b86535",
     "reading_periods": "4415abf7f09d4676bc75c5cdb73ee819",
     "reading_time_details": "19863eb4a7304f8d91f9d09582bfcdaa",
+    "reading_time_years": "",
+    "reading_time_months": "",
+    "reading_time_days": "",
 }
 
-LEGACY_BUCKETS = {"reading_days", "period_book_time", "daily_activity"}
+NOTION_DATABASE_TITLES = {
+    "books": "书架",
+    "notes": "笔记",
+    "reading_time_days": "阅读明细",
+}
+
+ACTIVE_BUCKETS = {"books", "notes", "reading_time_days"}
+READING_TIME_BUCKETS = ("reading_time_days",)
+LEGACY_BUCKETS = {"reading_periods", "reading_time_years", "reading_time_months", "reading_days", "period_book_time", "daily_activity", "reading_time_details"}
+GENERATED_NOTION_IDS_FILE = "notion-database-ids.json"
+WEREAD_MAX_WORKERS = 5
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync WeRead data into Notion databases.")
     parser.add_argument("--config", default="", help="Optional JSON file overriding Notion database ids.")
+    parser.add_argument("--log-file", default="", help="Write stdout/stderr logs to this file as well.")
+    parser.add_argument("--test-delete-block", action="store_true", help="Append and delete a temporary Notion block to test DELETE /blocks.")
+    parser.add_argument("--schema-report", action="store_true", help="Report missing/mismatched Notion database schema fields and exit.")
+    parser.add_argument("--ensure-schema", action="store_true", help="Create or update required Notion database schema fields before sync.")
+    parser.add_argument("--reset-weread-content", action="store_true", help="Archive all 来源=WeRead pages in the active databases before a full resync.")
+    parser.add_argument("--reset-buckets", default="", help="Comma-separated buckets to archive when --reset-weread-content is set. Defaults to all core buckets.")
     parser.add_argument("--from-raw", default="", help="Reuse Obsidian raw data directory instead of fetching notes again.")
     parser.add_argument("--reading-time-raw", default="", help="Reuse reading-time raw directory instead of fetching reading stats.")
     parser.add_argument("--limit-books", type=int, default=0, help="Only sync the first N books, useful for testing.")
@@ -49,8 +100,11 @@ def main() -> int:
     parser.add_argument("--force-fetch", action="store_true", help="Ignore local notion-sync raw cache and call WeRead again.")
     parser.add_argument("--force-update-existing", action="store_true", help="Update existing Notion pages even when no field changed.")
     parser.add_argument("--rewrite-book-bodies", action="store_true", help="Rewrite book page note/highlight blocks even when note content did not change.")
-    parser.add_argument("--only-buckets", default="", help="Comma-separated record buckets to sync, e.g. books,notes,reading_periods,reading_time_details.")
+    parser.add_argument("--only-buckets", default="", help="Comma-separated record buckets to sync, e.g. books,notes,reading_time_days.")
     parser.add_argument("--skip-relations", action="store_true", help="Skip relation patching after entity sync.")
+    parser.add_argument("--skip-heatmap", action="store_true", help="Skip reading heatmap generation and Notion dashboard upload.")
+    parser.add_argument("--heatmap-year", type=int, default=datetime.now(TZ).year, help="Year to render for the reading heatmap.")
+    parser.add_argument("--heatmap-dashboard-page-id", default="", help="Override the Notion dashboard page id used for the heatmap upload.")
     args = parser.parse_args()
 
     workspace_root = Path.cwd()
@@ -60,6 +114,10 @@ def main() -> int:
     records_root = data_root / "records"
     raw_root.mkdir(parents=True, exist_ok=True)
     records_root.mkdir(parents=True, exist_ok=True)
+    log_path = Path(args.log_file) if args.log_file else data_root / "sync.log"
+    sync_logger = SyncLogger(log_path)
+    sync_logger.start()
+    print(f"Log file: {log_path}", flush=True)
 
     notion_ids = load_notion_ids(args.config)
     source_raw_root = Path(args.from_raw) if args.from_raw else raw_root
@@ -68,6 +126,34 @@ def main() -> int:
 
     weread_key = os.environ.get("WEREAD_API_KEY", "")
     notion_token = os.environ.get("NOTION_TOKEN", "")
+    notion: NotionClient | None = None
+    if args.test_delete_block:
+        if not notion_token:
+            print("NOTION_TOKEN is not set.", file=sys.stderr)
+            return 1
+        notion = NotionClient(notion_token, logger=sync_logger)
+        test_delete_block(notion, notion_ids["books"])
+        return 0
+
+    if args.schema_report or args.ensure_schema:
+        if not notion_token:
+            print("NOTION_TOKEN is not set. Schema commands need Notion access.", file=sys.stderr)
+            return 1
+        notion = NotionClient(notion_token, logger=sync_logger)
+        if args.ensure_schema:
+            ensure_reading_time_database_ids(notion, notion_ids, data_root)
+            ensure_database_titles(notion, notion_ids)
+        elif missing_reading_time_database_ids(notion_ids):
+            print(f"Missing split reading time database ids: {', '.join(missing_reading_time_database_ids(notion_ids))}. Run --ensure-schema to create them.", file=sys.stderr)
+            return 1
+        schema_summary = ensure_schema(notion, notion_ids, apply_changes=args.ensure_schema)
+        if args.schema_report or schema_only_run(args):
+            write_json(data_root / "schema-report.json", schema_summary)
+            print_schema_report(schema_summary)
+            if args.ensure_schema:
+                print(f"Schema report: {data_root / 'schema-report.json'}")
+            return 0
+
     if not args.from_raw and not weread_key:
         print("WEREAD_API_KEY is not set. Use --from-raw to reuse cached WeRead data.", file=sys.stderr)
         return 1
@@ -91,30 +177,42 @@ def main() -> int:
     notebooks = filter_notebooks_by_book_ids(notebooks, shelf_book_ids)
     shelf_groups_by_book_id = build_shelf_groups_by_book_id(shelf)
     note_bundle = load_note_bundle(weread, raw_root, source_raw_root, notebooks, args.force_fetch, bool(args.from_raw))
+    progress_bundle = load_progress_bundle(weread, raw_root, source_raw_root, shelf_book_ids, args.force_fetch, bool(args.from_raw))
     reading_bundle = load_reading_bundle(weread, reading_time_raw, args.force_fetch)
 
-    records = build_records(notebooks, note_bundle, shelf, shelf_groups_by_book_id, reading_bundle)
+    records = build_records(notebooks, note_bundle, progress_bundle, shelf, shelf_groups_by_book_id, reading_bundle)
     write_records(records_root, records)
 
     selected_buckets = parse_only_buckets(args.only_buckets)
     sync_records = select_sync_records(records, selected_buckets)
-    active_buckets = selected_buckets or set(DEFAULT_NOTION_IDS)
+    active_buckets = selected_buckets or set(ACTIVE_BUCKETS)
+    heatmap_summary = {}
+    if should_sync_heatmap(args.skip_heatmap, selected_buckets):
+        heatmap_summary = render_reading_heatmap_artifacts(records_root, data_root, args.heatmap_year)
 
     summary = {
         "syncedAt": datetime.now(TZ).isoformat(),
         "dryRun": args.dry_run,
         "databaseIds": notion_ids,
         "selectedBuckets": sorted(selected_buckets) if selected_buckets else [],
+        "resetBuckets": sorted(parse_reset_buckets(args.reset_buckets)) if args.reset_weread_content else [],
         "counts": {name: len(values) for name, values in records.items()},
         "syncCounts": {name: len(values) for name, values in sync_records.items()},
     }
+    if heatmap_summary:
+        summary["heatmap"] = heatmap_summary
 
     if args.dry_run:
         write_json(data_root / "summary.json", summary)
         print(f"Built Notion records in {records_root}")
         return 0
 
-    notion = NotionClient(notion_token)
+    notion = notion or NotionClient(notion_token, logger=sync_logger)
+    ensure_reading_time_database_ids(notion, notion_ids, data_root)
+    ensure_database_titles(notion, notion_ids)
+    reset_summary = {}
+    if args.reset_weread_content:
+        reset_summary = archive_weread_content(notion, notion_ids, parse_reset_buckets(args.reset_buckets))
     sync_summary = sync_notion(
         notion,
         notion_ids,
@@ -122,149 +220,291 @@ def main() -> int:
         book_body_state_path=data_root / "book-body-state.json",
         active_buckets=active_buckets,
         rewrite_book_bodies=args.rewrite_book_bodies,
+        reuse_book_body_state=not args.reset_weread_content,
         force_update_existing=args.force_update_existing,
         skip_relations=args.skip_relations,
     )
+    if reset_summary:
+        sync_summary["resetArchived"] = reset_summary
     summary["notion"] = sync_summary
+    if heatmap_summary:
+        upload_summary = sync_reading_heatmap_to_dashboard(
+            notion,
+            notion_ids,
+            heatmap_summary,
+            args.heatmap_year,
+            args.heatmap_dashboard_page_id,
+        )
+        summary["heatmap"]["notion"] = upload_summary
     write_json(data_root / "summary.json", summary)
     print(f"Synced WeRead data into Notion. Summary: {data_root / 'summary.json'}")
+    sync_logger.close()
     return 0
 
 
-class WeReadClient:
-    def __init__(self, api_key: str):
-        self.api_key = api_key
-
-    def api(self, api_name: str, params: dict | None = None) -> dict:
-        payload = json.dumps(
-            {"api_name": api_name, **(params or {}), "skill_version": WEREAD_SKILL_VERSION},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        request = urllib.request.Request(
-            WEREAD_ENDPOINT,
-            data=payload,
-            method="POST",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                text = response.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"{api_name} HTTP {exc.code}: {text[:300]}") from exc
-
-        data = json.loads(text)
-        if data.get("upgrade_info"):
-            upgrade = data["upgrade_info"]
-            raise RuntimeError(f"skill upgrade required: {upgrade.get('message') or upgrade}")
-        if data.get("errcode") not in (None, 0):
-            raise RuntimeError(f"{api_name} errcode {data.get('errcode')}: {data.get('errmsg') or data.get('message') or 'unknown error'}")
-        return data
-
-
-class NotionClient:
-    def __init__(self, token: str):
-        self.token = token
-        self._last_request_at = 0.0
-
-    def request(self, method: str, path: str, payload: dict | None = None) -> dict:
-        self._throttle()
-        data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        request = urllib.request.Request(
-            f"{NOTION_API}{path}",
-            data=data,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-                "Notion-Version": NOTION_VERSION,
-            },
-        )
-        for attempt in range(6):
-            try:
-                with urllib.request.urlopen(request, timeout=60) as response:
-                    self._last_request_at = time.monotonic()
-                    text = response.read().decode("utf-8")
-                    return json.loads(text) if text else {}
-            except urllib.error.HTTPError as exc:
-                text = exc.read().decode("utf-8", errors="replace")
-                if exc.code in (429, 502, 503, 504) and attempt < 5:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise RuntimeError(f"Notion {method} {path} HTTP {exc.code}: {text[:500]}") from exc
-            except (urllib.error.URLError, http.client.RemoteDisconnected, TimeoutError, socket.timeout) as exc:
-                if attempt < 5:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise RuntimeError(f"Notion {method} {path} network error: {exc}") from exc
-
-        raise RuntimeError(f"Notion {method} {path} failed after retries")
-
-    def _throttle(self) -> None:
-        elapsed = time.monotonic() - self._last_request_at
-        if elapsed < 0.35:
-            time.sleep(0.35 - elapsed)
-
-    def list_pages(self, database_id: str) -> list[dict]:
-        results: list[dict] = []
-        payload: dict = {"page_size": 100}
-        while True:
-            data = self.request("POST", f"/databases/{database_id}/query", payload)
-            results.extend(data.get("results") or [])
-            if not data.get("has_more"):
-                return results
-            payload["start_cursor"] = data.get("next_cursor")
-
-    def create_page(self, database_id: str, properties: dict, cover_url: str = "", icon_url: str = "") -> dict:
-        payload: dict = {"parent": {"database_id": database_id}, "properties": properties}
-        if cover_url:
-            payload["cover"] = {"type": "external", "external": {"url": cover_url}}
-        if icon_url:
-            payload["icon"] = {"type": "external", "external": {"url": icon_url}}
-        return self.request("POST", "/pages", payload)
-
-    def update_page(self, page_id: str, properties: dict, cover_url: str = "", icon_url: str = "") -> dict:
-        payload: dict = {"properties": properties}
-        if cover_url:
-            payload["cover"] = {"type": "external", "external": {"url": cover_url}}
-        if icon_url:
-            payload["icon"] = {"type": "external", "external": {"url": icon_url}}
-        return self.request("PATCH", f"/pages/{page_id}", payload)
-
-    def archive_page(self, page_id: str) -> dict:
-        return self.request("PATCH", f"/pages/{page_id}", {"archived": True})
-
-    def list_block_children(self, block_id: str) -> list[dict]:
-        results: list[dict] = []
-        query = "?page_size=100"
-        while True:
-            data = self.request("GET", f"/blocks/{block_id}/children{query}")
-            results.extend(data.get("results") or [])
-            if not data.get("has_more"):
-                return results
-            cursor = urllib.parse.quote(data.get("next_cursor") or "")
-            query = f"?page_size=100&start_cursor={cursor}"
-
-    def append_block_children(self, block_id: str, children: list[dict]) -> list[dict]:
-        appended: list[dict] = []
-        for batch in list_chunks(children, 80):
-            data = self.request("PATCH", f"/blocks/{block_id}/children", {"children": batch})
-            appended.extend(data.get("results") or [])
-        return appended
-
-    def delete_block(self, block_id: str) -> None:
-        self.request("DELETE", f"/blocks/{block_id}")
+from weread_notion.client import NotionClient  # noqa: E402
 
 
 @dataclass
 class PageIndex:
     books: dict[str, str]
     notes: dict[str, str]
-    reading_periods: dict[str, str]
-    reading_time_details: dict[str, str]
+    reading_time_days: dict[str, str]
+
+
+@dataclass
+class UpsertResult:
+    page_ids: dict[str, str]
+    created_keys: set[str]
+    updated_keys: set[str]
+
+    @property
+    def changed_keys(self) -> set[str]:
+        return self.created_keys | self.updated_keys
+
+
+@dataclass
+class EntitySyncResult:
+    index: PageIndex
+    changed_keys: dict[str, set[str]]
+
+
+def schema_only_run(args: argparse.Namespace) -> bool:
+    sync_flags = [
+        args.from_raw,
+        args.reading_time_raw,
+        args.limit_books,
+        args.dry_run,
+        args.force_fetch,
+        args.force_update_existing,
+        args.rewrite_book_bodies,
+        args.only_buckets,
+        args.skip_relations,
+        args.reset_weread_content,
+        args.reset_buckets,
+    ]
+    return args.ensure_schema and not any(sync_flags)
+
+
+def ensure_reading_time_database_ids(notion: NotionClient, database_ids: dict[str, str], data_root: Path) -> None:
+    missing = missing_reading_time_database_ids(database_ids)
+    if not missing:
+        return
+    source_database_id = database_ids.get("reading_time_details")
+    if not source_database_id:
+        raise RuntimeError("Missing reading time database ids and no legacy reading_time_details id is available as parent source.")
+    source_database = notion.retrieve_database(source_database_id)
+    parent = source_database.get("parent") or {}
+    if not parent:
+        raise RuntimeError("Could not infer parent for split reading time databases.")
+    for bucket in missing:
+        created = notion.create_database(parent, NOTION_DATABASE_TITLES[bucket], full_reading_time_database_schema(database_ids, bucket))
+        database_ids[bucket] = created["id"].replace("-", "")
+        print(f"Created Notion database {bucket}: {created['id']}", flush=True)
+    write_json(data_root / GENERATED_NOTION_IDS_FILE, database_ids)
+
+
+def ensure_database_titles(notion: NotionClient, database_ids: dict[str, str]) -> None:
+    for bucket, title in NOTION_DATABASE_TITLES.items():
+        database_id = database_ids.get(bucket)
+        if not database_id:
+            continue
+        database = notion.retrieve_database(database_id)
+        current_title = plain_text_from_rich_text(database.get("title") or [])
+        if current_title == title:
+            continue
+        notion.update_database_title(database_id, title)
+        print(f"Renamed Notion database {bucket}: {current_title or '(untitled)'} -> {title}", flush=True)
+
+
+def missing_reading_time_database_ids(database_ids: dict[str, str]) -> list[str]:
+    return [bucket for bucket in READING_TIME_BUCKETS if not database_ids.get(bucket)]
+
+
+def full_reading_time_database_schema(database_ids: dict[str, str], bucket: str) -> dict[str, dict]:
+    schema = {}
+    for name, desired in reading_time_schema_fields(database_ids).items():
+        schema[name] = schema_update_payload(None, desired)
+    schema["标题"] = {"title": {}}
+    return schema
+
+
+def target_database_schema(database_ids: dict[str, str]) -> dict[str, dict[str, dict]]:
+    return {
+        "books": {
+            "阅读时长": {"type": "number", "schema": {"number": {}}},
+            "阅读天数": {"type": "number", "schema": {"number": {}}},
+            "开始阅读时间": {"type": "date", "schema": {"date": {}}},
+            "最后阅读时间": {"type": "date", "schema": {"date": {}}},
+            "完成时间": {"type": "date", "schema": {"date": {}}},
+            "评分": {"type": "number", "schema": {"number": {}}},
+            "我的评分": {
+                "type": "select",
+                "schema": {"select": {"options": select_schema_options(["⭐️", "⭐️⭐️⭐️", "⭐️⭐️⭐️⭐️⭐️", "未评分"])}},
+            },
+            "简介": {"type": "rich_text", "schema": {"rich_text": {}}},
+            "豆瓣链接": {"type": "url", "schema": {"url": {}}},
+            "豆瓣短评": {"type": "rich_text", "schema": {"rich_text": {}}},
+        },
+        "notes": {
+            "类型": {"type": "select", "schema": {"select": {"options": select_schema_options(["划线", "想法"])}}},
+            "chapterUid": {"type": "number", "schema": {"number": {}}},
+            "range": {"type": "rich_text", "schema": {"rich_text": {}}},
+            "bookmarkId": {"type": "rich_text", "schema": {"rich_text": {}}},
+            "reviewId": {"type": "rich_text", "schema": {"rich_text": {}}},
+            "bookVersion": {"type": "number", "schema": {"number": {}}},
+            "colorStyle": {"type": "number", "schema": {"number": {}}},
+            "style": {"type": "number", "schema": {"number": {}}},
+            "blockId": {"type": "rich_text", "schema": {"rich_text": {}}},
+            "微信读书位置链接": {"type": "url", "schema": {"url": {}}},
+        },
+        "reading_time_days": reading_time_schema_fields(database_ids),
+    }
+
+
+def reading_time_schema_fields(database_ids: dict[str, str]) -> dict[str, dict]:
+    return {
+        "明细ID": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "明细类型": {"type": "select", "schema": {"select": {"options": select_schema_options(["每日总时长"])}}},
+        "粒度": {"type": "select", "schema": {"select": {"options": select_schema_options(["Day"])}}},
+        "日期": {"type": "date", "schema": {"date": {}}},
+        "年份键": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "月份键": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "周键": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "日期键": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "周期键": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "阅读秒数": {"type": "number", "schema": {"number": {}}},
+        "阅读分钟": {"type": "number", "schema": {"number": {}}},
+        "阅读小时": {"type": "number", "schema": {"number": {}}},
+        "时长": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "年份": {"type": "number", "schema": {"number": {}}},
+        "月份": {"type": "number", "schema": {"number": {}}},
+        "排序键": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "是否当前年": {"type": "checkbox", "schema": {"checkbox": {}}},
+        "是否当前月": {"type": "checkbox", "schema": {"checkbox": {}}},
+        "标签": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "热力等级": {"type": "number", "schema": {"number": {}}},
+        "热力图": {"type": "rich_text", "schema": {"rich_text": {}}},
+        "热力标签": {"type": "select", "schema": {"select": {"options": select_schema_options(["0 无阅读", "1 轻度", "2 中等", "3 较高", "4 很高"])}}},
+        "来源": {"type": "select", "schema": {"select": {"options": select_schema_options(["WeRead"])}}},
+        "最后同步": {"type": "date", "schema": {"date": {}}},
+    }
+
+
+def select_schema_options(names: list[str]) -> list[dict]:
+    colors = ["default", "gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"]
+    return [{"name": name, "color": colors[index % len(colors)]} for index, name in enumerate(names)]
+
+
+def ensure_schema(notion: NotionClient, database_ids: dict[str, str], apply_changes: bool) -> dict:
+    targets = target_database_schema(database_ids)
+    summary = {"applied": apply_changes, "databases": {}}
+    for bucket, required in targets.items():
+        database = notion.retrieve_database(database_ids[bucket])
+        existing = database.get("properties") or {}
+        updates: dict[str, dict] = {}
+        changes: list[dict] = []
+        for name, desired in required.items():
+            current = existing.get(name)
+            change = database_property_change(name, current, desired)
+            if not change:
+                continue
+            changes.append(change)
+            updates[name] = schema_update_payload(current, desired)
+        if apply_changes and updates:
+            notion.update_database(database_ids[bucket], updates)
+        summary["databases"][bucket] = {
+            "databaseId": database_ids[bucket],
+            "changes": changes,
+            "applied": bool(apply_changes and updates),
+        }
+    return summary
+
+
+def database_property_change(name: str, current: dict | None, desired: dict) -> dict | None:
+    if not current:
+        return {"property": name, "change": "missing", "desiredType": desired["type"]}
+    current_type = current.get("type")
+    if current_type != desired["type"]:
+        return {"property": name, "change": "type_mismatch", "currentType": current_type, "desiredType": desired["type"]}
+    if desired["type"] == "select":
+        existing_names = {option.get("name") for option in ((current.get("select") or {}).get("options") or [])}
+        desired_names = {option["name"] for option in ((desired.get("schema") or {}).get("select") or {}).get("options") or []}
+        missing = sorted(desired_names - existing_names)
+        if missing:
+            return {"property": name, "change": "missing_select_options", "options": missing}
+    if desired["type"] == "relation":
+        current_relation = current.get("relation") or {}
+        desired_relation = (desired.get("schema") or {}).get("relation") or {}
+        if normalize_notion_id(current_relation.get("database_id") or "") != normalize_notion_id(desired_relation.get("database_id") or ""):
+            return {
+                "property": name,
+                "change": "relation_target_mismatch",
+                "currentDatabaseId": current_relation.get("database_id") or "",
+                "desiredDatabaseId": desired_relation.get("database_id") or "",
+            }
+    return None
+
+
+def normalize_notion_id(value: str) -> str:
+    return str(value or "").replace("-", "")
+
+
+def schema_update_payload(current: dict | None, desired: dict) -> dict:
+    payload = json.loads(json.dumps(desired["schema"], ensure_ascii=False))
+    if desired["type"] == "select" and current and current.get("type") == "select":
+        existing = ((current.get("select") or {}).get("options") or [])
+        desired_options = ((payload.get("select") or {}).get("options") or [])
+        merged: dict[str, dict] = {
+            option.get("name"): {"name": option.get("name"), "color": option.get("color") or "default"}
+            for option in existing
+            if option.get("name")
+        }
+        for option in desired_options:
+            merged.setdefault(option["name"], option)
+        payload["select"]["options"] = list(merged.values())
+    return payload
+
+
+def print_schema_report(summary: dict) -> None:
+    total = 0
+    for bucket, details in (summary.get("databases") or {}).items():
+        changes = details.get("changes") or []
+        total += len(changes)
+        print(f"Schema {bucket}: {len(changes)} change(s)")
+        for change in changes:
+            print(f"  - {change}")
+    if total == 0:
+        print("Schema is already up to date.")
+
+
+def archive_weread_content(notion: NotionClient, database_ids: dict[str, str], buckets: set[str]) -> dict:
+    summary: dict[str, int] = {}
+    print("Reset WeRead content: archive 来源=WeRead pages")
+    for bucket in ("books", "notes", *READING_TIME_BUCKETS):
+        if bucket not in buckets:
+            continue
+        pages = [
+            page
+            for page in notion.list_pages(database_ids[bucket])
+            if page_select(page, "来源") == "WeRead"
+        ]
+        summary[bucket] = len(pages)
+        for pos, page in enumerate(pages, start=1):
+            log_progress(f"reset archive {bucket}", pos, len(pages))
+            safe_archive_page(notion, page["id"])
+    return summary
+
+
+def safe_archive_page(notion: NotionClient, page_id: str) -> bool:
+    try:
+        notion.archive_page(page_id)
+        return True
+    except RuntimeError as exc:
+        message = str(exc)
+        if "Can't edit block that is archived" in message or "already archived" in message:
+            return False
+        raise
 
 
 def sync_notion(
@@ -274,6 +514,7 @@ def sync_notion(
     book_body_state_path: Path,
     active_buckets: set[str],
     rewrite_book_bodies: bool = False,
+    reuse_book_body_state: bool = True,
     force_update_existing: bool = False,
     skip_relations: bool = False,
 ) -> dict:
@@ -283,10 +524,11 @@ def sync_notion(
         "relations": {"updated": {}, "skipped": {}},
         "bookBodies": {"updated": 0, "skipped": 0},
     }
-    index = sync_entities(notion, database_ids, records, summary["entities"], summary["archived"], active_buckets, force_update_existing)
-    sync_book_bodies(notion, database_ids, records, index, summary["bookBodies"], book_body_state_path, rewrite_book_bodies)
+    entity_result = sync_entities(notion, database_ids, records, summary["entities"], summary["archived"], active_buckets, force_update_existing)
+    index = entity_result.index
+    sync_book_bodies(notion, database_ids, records, index, summary["bookBodies"], book_body_state_path, rewrite_book_bodies, reuse_book_body_state)
     if not skip_relations:
-        sync_relations(notion, database_ids, records, index, summary["relations"])
+        sync_relations(notion, database_ids, records, index, entity_result.changed_keys, summary["relations"])
     return summary
 
 
@@ -298,7 +540,7 @@ def sync_entities(
     archive_summary: dict,
     active_buckets: set[str],
     force_update_existing: bool,
-) -> PageIndex:
+) -> EntitySyncResult:
     print("Sync entities: books")
     book_pages = upsert_records(
         notion,
@@ -329,37 +571,35 @@ def sync_entities(
         archive_stale="notes" in active_buckets,
         force_update_existing=force_update_existing,
     )
-    print("Sync entities: reading_periods")
-    period_pages = upsert_records(
-        notion,
-        database_ids["reading_periods"],
-        records["reading_periods"],
-        lambda record: record["period_key"],
-        lambda page: page_rich_text(page, "周期键"),
-        lambda record, index: reading_period_properties(record),
-        icon_url=reading_period_icon_url,
-        summary=summary,
-        bucket="reading_periods",
-        archive_summary=archive_summary,
-        archive_stale=False,
-        force_update_existing=force_update_existing,
+    reading_time_pages: dict[str, UpsertResult] = {}
+    for bucket in READING_TIME_BUCKETS:
+        print(f"Sync entities: {bucket}")
+        reading_time_pages[bucket] = upsert_records(
+            notion,
+            database_ids[bucket],
+            records[bucket],
+            lambda record: record["detail_id"],
+            lambda page: page_rich_text(page, "明细ID"),
+            lambda record, idx: reading_time_detail_properties(record, None),
+            icon_url=reading_time_detail_icon_url,
+            summary=summary,
+            bucket=bucket,
+            archive_summary=archive_summary,
+            archive_stale=bucket in active_buckets,
+            force_update_existing=force_update_existing,
+        )
+    return EntitySyncResult(
+        index=PageIndex(
+            book_pages.page_ids,
+            note_pages.page_ids,
+            reading_time_pages["reading_time_days"].page_ids,
+        ),
+        changed_keys={
+            "books": book_pages.changed_keys,
+            "notes": note_pages.changed_keys,
+            "reading_time_days": reading_time_pages["reading_time_days"].changed_keys,
+        },
     )
-    print("Sync entities: reading_time_details")
-    reading_time_detail_pages = upsert_records(
-        notion,
-        database_ids["reading_time_details"],
-        records["reading_time_details"],
-        lambda record: record["detail_id"],
-        lambda page: page_rich_text(page, "明细ID"),
-        lambda record, idx: reading_time_detail_properties(record, None),
-        icon_url=reading_time_detail_icon_url,
-        summary=summary,
-        bucket="reading_time_details",
-        archive_summary=archive_summary,
-        archive_stale="reading_time_details" in active_buckets,
-        force_update_existing=force_update_existing,
-    )
-    return PageIndex(book_pages, note_pages, period_pages, reading_time_detail_pages)
 
 
 def sync_book_bodies(
@@ -370,16 +610,17 @@ def sync_book_bodies(
     summary: dict,
     state_path: Path,
     rewrite_book_bodies: bool,
+    reuse_book_body_state: bool,
 ) -> None:
     notes_by_book = group_notes_by_book(records.get("notes") or [])
     if not notes_by_book:
         return
-    state = load_json(state_path) if state_path.exists() else {}
+    state = load_book_body_state(state_path) if reuse_book_body_state else {}
     body_state = state.setdefault("bookBodies", {})
 
-    book_pages = dict(index.books)
-    if len(book_pages) < len(notes_by_book):
-        book_pages.update(
+    book_page_ids = dict(index.books)
+    if len(book_page_ids) < len(notes_by_book):
+        book_page_ids.update(
             {
                 page_rich_text(page, "书籍ID"): page["id"]
                 for page in notion.list_pages(database_ids["books"])
@@ -390,110 +631,222 @@ def sync_book_bodies(
     print("Sync book bodies: notes and highlights")
     for pos, (book_id, notes) in enumerate(sorted(notes_by_book.items()), start=1):
         log_progress("book bodies", pos, len(notes_by_book))
-        page_id = book_pages.get(book_id)
+        page_id = book_page_ids.get(book_id)
         if not page_id:
             summary["skipped"] += 1
             continue
 
         body_hash = book_notes_body_hash(notes)
-        children = notion.list_block_children(page_id)
-        section = managed_book_notes_section(children)
         saved = body_state.get(book_id) or {}
-        if section and section["hash"] == body_hash and not rewrite_book_bodies:
+        saved_is_current = (
+            saved.get("pageId") == page_id
+            and saved.get("hash") == body_hash
+            and saved.get("renderVersion") == BOOK_NOTES_RENDER_VERSION
+            and saved.get("blockIds")
+        )
+        if saved_is_current and not rewrite_book_bodies:
             summary["skipped"] += 1
             continue
-        if not section and saved.get("hash") == body_hash and not rewrite_book_bodies:
-            summary["skipped"] += 1
-            continue
-        if section is None and has_orphan_book_notes_marker(children):
-            print(f"  skip book body {book_id}: found incomplete managed section", file=sys.stderr)
-            summary["skipped"] += 1
-            continue
-        for block_id in saved.get("blockIds") or []:
-            safe_delete_block(notion, block_id)
-        if section:
-            for block in section["blocks"]:
+
+        try:
+            print(f"  book body start {pos}/{len(notes_by_book)} book_id={book_id} notes={len(notes)} saved_blocks={len(saved.get('blockIds') or [])}", flush=True)
+            children = notion.list_block_children(page_id)
+            legacy_blocks = legacy_book_notes_callout_blocks(children, notes)
+            legacy_delete_count = 0
+            for block in legacy_blocks:
                 safe_delete_block(notion, block["id"])
-        appended = notion.append_block_children(page_id, book_notes_blocks(notes, body_hash))
-        body_state[book_id] = {
-            "pageId": page_id,
-            "hash": body_hash,
-            "renderVersion": BOOK_NOTES_RENDER_VERSION,
-            "blockIds": [block.get("id") for block in appended if block.get("id")],
-            "syncedAt": datetime.now(TZ).isoformat(),
-        }
-        summary["updated"] += 1
+                legacy_delete_count += 1
+            delete_count = legacy_delete_count
+
+            if saved_is_current and not rewrite_book_bodies:
+                body_state[book_id] = {**saved, "syncedAt": datetime.now(TZ).isoformat()}
+                summary["updated"] += 1 if legacy_delete_count else 0
+                summary["skipped"] += 0 if legacy_delete_count else 1
+                write_json(state_path, state)
+                print(f"  book body done {pos}/{len(notes_by_book)} book_id={book_id} deleted_legacy={legacy_delete_count} kept_blue={len(saved.get('blockIds') or [])}", flush=True)
+                continue
+
+            saved_blocks_belong_to_page = saved.get("pageId") == page_id
+            if saved.get("blockIds") and saved_blocks_belong_to_page:
+                if not rewrite_book_bodies:
+                    summary["skipped"] += 1
+                    summary.setdefault("failed", {})[book_id] = "tracked blue body differs from current hash; kept existing blue blocks"
+                    write_json(state_path, state)
+                    print(f"  skip book body {book_id}: tracked blue body differs from current hash; kept_blue={len(saved.get('blockIds') or [])} deleted_legacy={legacy_delete_count}", file=sys.stderr, flush=True)
+                    continue
+                for block_id in saved.get("blockIds") or []:
+                    safe_delete_block(notion, block_id)
+                    delete_count += 1
+
+            section = None
+            if not saved.get("blockIds") or rewrite_book_bodies:
+                children = notion.list_block_children(page_id)
+                section = managed_book_notes_section(children)
+                if section and section["hash"] == body_hash and not rewrite_book_bodies:
+                    summary["skipped"] += 1
+                    continue
+                if section and section["hash"] != body_hash and not rewrite_book_bodies:
+                    summary["skipped"] += 1
+                    summary.setdefault("failed", {})[book_id] = "managed blue body differs from current hash; run --rewrite-book-bodies to replace it"
+                    write_json(state_path, state)
+                    print(f"  skip book body {book_id}: managed blue body differs from current hash; existing blocks={len(section['blocks'])}", file=sys.stderr, flush=True)
+                    continue
+                if section and rewrite_book_bodies:
+                    for block in section["blocks"]:
+                        safe_delete_block(notion, block["id"])
+                    delete_count += len(section["blocks"])
+                if section is None and has_orphan_book_notes_marker(children):
+                    print(f"  book body {book_id}: found incomplete managed section; keeping markers and appending blue body", file=sys.stderr)
+
+            appended = notion.append_block_children(page_id, book_notes_blocks(notes, body_hash))
+            body_state[book_id] = {
+                "pageId": page_id,
+                "hash": body_hash,
+                "renderVersion": BOOK_NOTES_RENDER_VERSION,
+                "blockIds": [block.get("id") for block in appended if block.get("id")],
+                "syncedAt": datetime.now(TZ).isoformat(),
+            }
+            summary["updated"] += 1
+            write_json(state_path, state)
+            print(f"  book body done {pos}/{len(notes_by_book)} book_id={book_id} deleted={delete_count} appended={len(appended)}", flush=True)
+        except RuntimeError as exc:
+            summary["skipped"] += 1
+            summary.setdefault("failed", {})[book_id] = str(exc)
+            write_json(state_path, state)
+            print(f"  skip book body {book_id}: {exc}", file=sys.stderr, flush=True)
+    if body_state and not state_path.exists():
         write_json(state_path, state)
 
 
-def sync_relations(notion: NotionClient, database_ids: dict[str, str], records: dict[str, list[dict]], index: PageIndex, summary: dict) -> None:
-    for bucket in ("notes", "reading_time_details"):
+def sync_relations(
+    notion: NotionClient,
+    database_ids: dict[str, str],
+    records: dict[str, list[dict]],
+    index: PageIndex,
+    changed_keys: dict[str, set[str]],
+    summary: dict,
+) -> None:
+    for bucket in ("notes", *READING_TIME_BUCKETS):
         summary["updated"].setdefault(bucket, 0)
         summary["skipped"].setdefault(bucket, 0)
+        summary.setdefault("failed", {}).setdefault(bucket, {})
 
-    book_pages = {
-        page_rich_text(page, "书籍ID"): page["id"]
-        for page in notion.list_pages(database_ids["books"])
-        if page_rich_text(page, "书籍ID")
+    changed_note_keys = changed_keys.get("notes") or set()
+    changed_book_keys = changed_keys.get("books") or set()
+    note_records = relation_candidate_notes(records["notes"], changed_note_keys, changed_book_keys)
+    reading_time_records_by_bucket = {
+        bucket: relation_candidate_reading_time(records[bucket], changed_keys.get(bucket) or set(), changed_book_keys)
+        for bucket in READING_TIME_BUCKETS
     }
-    period_pages = {
-        page_rich_text(page, "周期键"): page["id"]
-        for page in notion.list_pages(database_ids["reading_periods"])
-        if page_rich_text(page, "周期键")
-    }
-    note_pages = {
-        page_rich_text(page, "笔记ID"): page
-        for page in notion.list_pages(database_ids["notes"])
-        if page_rich_text(page, "笔记ID")
-    }
-    reading_time_detail_pages = {
-        page_rich_text(page, "明细ID"): page
-        for page in notion.list_pages(database_ids["reading_time_details"])
-        if page_rich_text(page, "明细ID")
-    }
+    summary["skipped"]["notes"] += len(records["notes"]) - len(note_records)
+    for bucket in READING_TIME_BUCKETS:
+        summary["skipped"][bucket] += len(records[bucket]) - len(reading_time_records_by_bucket[bucket])
+    if not note_records and not any(reading_time_records_by_bucket.values()):
+        print("Sync relations: no changed note/book candidates")
+        return
 
-    print("Sync relations: notes")
-    for pos, record in enumerate(records["notes"], start=1):
-        log_progress("relations notes", pos, len(records["notes"]))
-        page = note_pages.get(record["key"])
-        page_id = (page or {}).get("id") or index.notes.get(record["key"])
+    book_pages = dict(index.books)
+    if not book_pages:
+        book_pages = {
+            page_rich_text(page, "书籍ID"): page["id"]
+            for page in notion.list_pages(database_ids["books"])
+            if page_rich_text(page, "书籍ID")
+        }
+
+    print(f"Sync relations: notes ({len(note_records)} candidates)")
+    for pos, record in enumerate(note_records, start=1):
+        log_progress("relations notes", pos, len(note_records))
+        page_id = index.notes.get(record["key"])
         relation_props = {}
         if record["book_id"] in book_pages:
             relation_props["书籍"] = relation_prop([book_pages[record["book_id"]]])
         if not page_id or not relation_props:
             summary["skipped"]["notes"] += 1
             continue
+        page = notion.retrieve_page(page_id)
         if page and not page_needs_update(page, relation_props):
             summary["skipped"]["notes"] += 1
             continue
         relation_props["最后同步"] = date_prop(datetime.now(TZ).isoformat(), is_datetime=True)
-        notion.update_page(page_id, relation_props)
+        try:
+            notion.update_page(page_id, relation_props)
+        except RuntimeError as exc:
+            summary["failed"]["notes"][record["key"]] = str(exc)
+            summary["skipped"]["notes"] += 1
+            print(f"  skip relations notes {record['key']}: {exc}", file=sys.stderr, flush=True)
+            continue
         summary["updated"]["notes"] += 1
 
-    print("Sync relations: reading_time_details")
-    for pos, record in enumerate(records["reading_time_details"], start=1):
-        log_progress("relations reading_time_details", pos, len(records["reading_time_details"]))
-        page = reading_time_detail_pages.get(record["key"])
-        page_id = (page or {}).get("id") or index.reading_time_details.get(record["key"])
-        relation_props = {}
-        if record.get("book_id") and record["book_id"] in book_pages:
-            relation_props["书籍"] = relation_prop([book_pages[record["book_id"]]])
-        if record.get("year_key") and record["year_key"] in period_pages:
-            relation_props["年"] = relation_prop([period_pages[record["year_key"]]])
-        if record.get("month_key") and record["month_key"] in period_pages:
-            relation_props["月"] = relation_prop([period_pages[record["month_key"]]])
-        if not page_id:
-            summary["skipped"]["reading_time_details"] += 1
-            continue
-        if page and relation_props and not page_needs_update(page, relation_props):
-            summary["skipped"]["reading_time_details"] += 1
-            continue
-        if not relation_props:
-            summary["skipped"]["reading_time_details"] += 1
-            continue
-        relation_props["最后同步"] = date_prop(datetime.now(TZ).isoformat(), is_datetime=True)
-        notion.update_page(page_id, relation_props)
-        summary["updated"]["reading_time_details"] += 1
+    for bucket in READING_TIME_BUCKETS:
+        bucket_records = reading_time_records_by_bucket[bucket]
+        print(f"Sync relations: {bucket} ({len(bucket_records)} candidates)")
+        bucket_index = getattr(index, bucket)
+        for pos, record in enumerate(bucket_records, start=1):
+            log_progress(f"relations {bucket}", pos, len(bucket_records))
+            page_id = bucket_index.get(record["key"])
+            relation_props = reading_time_relation_props(record, book_pages)
+            if not page_id:
+                summary["skipped"][bucket] += 1
+                continue
+            if not relation_props:
+                summary["skipped"][bucket] += 1
+                continue
+            page = notion.retrieve_page(page_id)
+            if page and relation_props and not page_needs_update(page, relation_props):
+                summary["skipped"][bucket] += 1
+                continue
+            relation_props["最后同步"] = date_prop(datetime.now(TZ).isoformat(), is_datetime=True)
+            try:
+                notion.update_page(page_id, relation_props)
+            except RuntimeError as exc:
+                summary["failed"][bucket][record["key"]] = str(exc)
+                summary["skipped"][bucket] += 1
+                print(f"  skip relations {bucket} {record['key']}: {exc}", file=sys.stderr, flush=True)
+                continue
+            summary["updated"][bucket] += 1
+
+
+def relation_candidate_notes(records: list[dict], changed_note_keys: set[str], changed_book_keys: set[str]) -> list[dict]:
+    if not changed_note_keys and not changed_book_keys:
+        return []
+    return [
+        record
+        for record in records
+        if record.get("key") in changed_note_keys or record.get("book_id") in changed_book_keys
+    ]
+
+
+def relation_candidate_reading_time(records: list[dict], changed_record_keys: set[str], changed_book_keys: set[str]) -> list[dict]:
+    if not changed_record_keys and not changed_book_keys:
+        return []
+    return [
+        record
+        for record in records
+        if record.get("book_id") and (record.get("key") in changed_record_keys or record.get("book_id") in changed_book_keys)
+    ]
+
+
+def reading_time_relation_props(record: dict, book_pages: dict[str, str]) -> dict:
+    relation_props = {}
+    if record.get("book_id") and record["book_id"] in book_pages:
+        relation_props["书籍"] = relation_prop([book_pages[record["book_id"]]])
+    return relation_props
+
+
+def test_delete_block(notion: NotionClient, books_database_id: str) -> None:
+    page = notion.first_database_page(books_database_id)
+    page_id = page["id"]
+    marker = f"WeRead delete-block test {datetime.now(TZ).isoformat()}"
+    print(f"Test DELETE /blocks using page_id={page_id}", flush=True)
+    appended = notion.append_block_children(page_id, [paragraph_block(marker)])
+    if not appended or not appended[0].get("id"):
+        raise RuntimeError("Notion append test block did not return a block id")
+    block_id = appended[0]["id"]
+    print(f"  appended temporary block_id={block_id}", flush=True)
+    started = time.monotonic()
+    notion.delete_block(block_id)
+    elapsed = time.monotonic() - started
+    print(f"  deleted temporary block_id={block_id} in {elapsed:.1f}s", flush=True)
 
 
 def upsert_records(
@@ -511,16 +864,24 @@ def upsert_records(
     archive_summary: dict | None = None,
     archive_stale: bool = False,
     force_update_existing: bool = False,
-) -> dict[str, str]:
+) -> UpsertResult:
     page_ids: dict[str, str] = {}
+    created_keys: set[str] = set()
+    updated_keys: set[str] = set()
     summary["created"].setdefault(bucket, 0)
     summary["updated"].setdefault(bucket, 0)
     summary["skipped"].setdefault(bucket, 0)
+    summary.setdefault("failed", {}).setdefault(bucket, {})
+    existing_pages_by_key: dict[str, list[dict]] = {}
+    for page in notion.list_pages(database_id):
+        key = page_lookup_key(page)
+        if key:
+            existing_pages_by_key.setdefault(key, []).append(page)
     existing_by_key = {
-        key: page
-        for page in notion.list_pages(database_id)
-        if (key := page_lookup_key(page))
+        key: sorted(pages, key=lambda page: page.get("last_edited_time") or "", reverse=True)[0]
+        for key, pages in existing_pages_by_key.items()
     }
+    archived_duplicate_page_ids: set[str] = set()
     for pos, record in enumerate(records, start=1):
         log_progress(f"entities {bucket}", pos, len(records))
         lookup_key = record_lookup_key(record)
@@ -528,23 +889,54 @@ def upsert_records(
         cover = cover_url(record) if cover_url else ""
         icon = icon_url(record) if icon_url else ""
         if lookup_key in existing_by_key:
-            existing_page = existing_by_key[lookup_key]
+            existing_pages = existing_pages_by_key.get(lookup_key) or [existing_by_key[lookup_key]]
+            existing_page = choose_existing_page(existing_pages, properties, cover, icon)
+            for duplicate_page in existing_pages:
+                duplicate_page_id = duplicate_page.get("id") or ""
+                if duplicate_page_id == existing_page.get("id") or duplicate_page_id in archived_duplicate_page_ids:
+                    continue
+                if page_select(duplicate_page, "来源") != "WeRead":
+                    continue
+                safe_archive_page(notion, duplicate_page_id)
+                archived_duplicate_page_ids.add(duplicate_page_id)
+                archive_summary = archive_summary if archive_summary is not None else {}
+                archive_summary[bucket] = archive_summary.get(bucket, 0) + 1
             page_id = existing_page["id"]
             if not force_update_existing and not page_needs_update(existing_page, properties, cover, icon):
                 summary["skipped"][bucket] += 1
                 page_ids[record["key"]] = page_id
                 continue
-            notion.update_page(page_id, properties, cover, icon)
+            try:
+                notion.update_page(page_id, properties, cover, icon)
+            except RuntimeError as exc:
+                summary["failed"][bucket][lookup_key] = str(exc)
+                page_ids[record["key"]] = page_id
+                print(f"  skip {bucket} {lookup_key}: {exc}", file=sys.stderr, flush=True)
+                continue
             summary["updated"][bucket] += 1
+            updated_keys.add(record["key"])
         else:
-            page = notion.create_page(database_id, properties, cover, icon)
+            try:
+                page = notion.create_page(database_id, properties, cover, icon)
+            except RuntimeError as exc:
+                summary["failed"][bucket][lookup_key] = str(exc)
+                print(f"  skip {bucket} {lookup_key}: {exc}", file=sys.stderr, flush=True)
+                continue
             page_id = page["id"]
             existing_by_key[lookup_key] = page
             summary["created"][bucket] += 1
+            created_keys.add(record["key"])
         page_ids[record["key"]] = page_id
     if archive_stale:
         archive_stale_pages(notion, existing_by_key, {record_lookup_key(record) for record in records}, archive_summary or {}, bucket)
-    return page_ids
+    return UpsertResult(page_ids, created_keys, updated_keys)
+
+
+def choose_existing_page(pages: list[dict], properties: dict, cover: str, icon: str) -> dict:
+    for page in sorted(pages, key=lambda item: item.get("last_edited_time") or "", reverse=True):
+        if not page_needs_update(page, properties, cover, icon):
+            return page
+    return sorted(pages, key=lambda item: item.get("last_edited_time") or "", reverse=True)[0]
 
 
 def archive_stale_pages(notion: NotionClient, existing_by_key: dict[str, dict], desired_keys: set[str], summary: dict, bucket: str) -> None:
@@ -604,6 +996,8 @@ def desired_property_value(prop: dict):
     if "select" in prop:
         select = prop.get("select") or {}
         return select.get("name") or ""
+    if "checkbox" in prop:
+        return bool(prop.get("checkbox"))
     if "date" in prop:
         date = prop.get("date") or {}
         return date.get("start") or ""
@@ -625,6 +1019,8 @@ def notion_property_value(prop: dict):
     if prop_type == "select":
         select = prop.get("select") or {}
         return select.get("name") or ""
+    if prop_type == "checkbox":
+        return bool(prop.get("checkbox"))
     if prop_type == "date":
         date = prop.get("date") or {}
         return date.get("start") or ""
@@ -682,15 +1078,11 @@ def load_shelf(client: WeReadClient, raw_root: Path, source_raw_root: Path, work
 
 
 def load_note_bundle(client: WeReadClient, raw_root: Path, source_raw_root: Path, notebooks: list[dict], force_fetch: bool, from_raw: bool) -> dict[str, dict]:
-    bundle: dict[str, dict] = {}
-    for index, notebook in enumerate(notebooks, start=1):
+    def _load_one(notebook: dict) -> tuple[str, dict] | None:
         book = notebook.get("book") or {}
         book_id = str(notebook.get("bookId") or book.get("bookId") or "")
         if not book_id:
-            continue
-        title = clean_text(book.get("title") or f"Book {book_id}")
-        print(f"[{index}/{len(notebooks)}] 读取微信读书笔记数据: {title}")
-
+            return None
         info = load_or_fetch_json(
             client,
             raw_root,
@@ -714,7 +1106,75 @@ def load_note_bundle(client: WeReadClient, raw_root: Path, source_raw_root: Path
             default={},
         )
         reviews = load_reviews(client, raw_root, source_raw_root, book_id, force_fetch, from_raw)
-        bundle[book_id] = {"info": info or {}, "bookmarks": bookmarks or {}, "reviews": reviews}
+        return book_id, {"info": info or {}, "bookmarks": bookmarks or {}, "reviews": reviews}
+
+    bundle: dict[str, dict] = {}
+    try:
+        with ThreadPoolExecutor(max_workers=WEREAD_MAX_WORKERS) as executor:
+            futures = [executor.submit(_load_one, notebook) for notebook in notebooks]
+            raw_results = [future.result() for future in futures]
+        results = [r for r in raw_results if r is not None]
+        title_by_id: dict[str, str] = {}
+        for notebook in notebooks:
+            book = notebook.get("book") or {}
+            book_id = str(notebook.get("bookId") or book.get("bookId") or "")
+            if book_id:
+                title_by_id[book_id] = clean_text(book.get("title") or f"Book {book_id}")
+        for index, (book_id, data) in enumerate(results, start=1):
+            title = title_by_id.get(book_id, book_id)
+            print(f"[{index}/{len(results)}] 读取微信读书笔记数据: {title}", flush=True)
+            bundle[book_id] = data
+        return bundle
+    except Exception:
+        pass
+
+    # Fall back to sequential execution
+    bundle.clear()
+    for index, notebook in enumerate(notebooks, start=1):
+        result = _load_one(notebook)
+        if result is None:
+            continue
+        book_id, data = result
+        book = notebook.get("book") or {}
+        title = clean_text(book.get("title") or f"Book {book_id}")
+        print(f"[{index}/{len(notebooks)}] 读取微信读书笔记数据: {title}", flush=True)
+        bundle[book_id] = data
+    return bundle
+
+
+def load_progress_bundle(client: WeReadClient, raw_root: Path, source_raw_root: Path, book_ids: set[str], force_fetch: bool, from_raw: bool) -> dict[str, dict]:
+    def _load_one(book_id: str) -> tuple[str, dict]:
+        progress = load_or_fetch_json(
+            client,
+            raw_root,
+            source_raw_root,
+            f"book-progress.{book_id}.json",
+            "/book/getprogress",
+            {"bookId": book_id},
+            force_fetch,
+            from_raw,
+            default={},
+        )
+        return book_id, progress or {}
+
+    bundle: dict[str, dict] = {}
+    sorted_ids = sorted(book_ids)
+    try:
+        with ThreadPoolExecutor(max_workers=WEREAD_MAX_WORKERS) as executor:
+            futures = [executor.submit(_load_one, book_id) for book_id in sorted_ids]
+            results = [future.result() for future in futures]
+        for index, (book_id, progress) in enumerate(results, start=1):
+            print(f"[{index}/{len(results)}] 读取微信读书阅读进度: {book_id}", flush=True)
+            bundle[book_id] = progress
+        return bundle
+    except Exception:
+        pass
+
+    # Fall back to sequential execution
+    bundle.clear()
+    for index, book_id in enumerate(sorted_ids, start=1):
+        print(f"[{index}/{len(sorted_ids)}] 读取微信读书阅读进度: {book_id}", flush=True)
+        bundle[book_id] = _load_one(book_id)[1]
     return bundle
 
 
@@ -739,7 +1199,7 @@ def load_or_fetch_json(
         return default
     try:
         data = client.api(api_name, params)
-    except Exception as exc:
+    except RuntimeError as exc:
         print(f"  {api_name} failed for {params}: {exc}", file=sys.stderr)
         return default
     write_json(target_path, data)
@@ -748,9 +1208,7 @@ def load_or_fetch_json(
 
 def load_reviews(client: WeReadClient, raw_root: Path, source_raw_root: Path, book_id: str, force_fetch: bool, from_raw: bool) -> list[dict]:
     if from_raw:
-        reviews = load_reviews_from_raw(source_raw_root, book_id)
-        if reviews:
-            return reviews
+        return load_reviews_from_raw(source_raw_root, book_id)
     existing = [] if force_fetch else load_reviews_from_raw(raw_root, book_id)
     if existing:
         return existing
@@ -771,88 +1229,33 @@ def load_reviews(client: WeReadClient, raw_root: Path, source_raw_root: Path, bo
         page += 1
 
 
-def load_reading_bundle(client: WeReadClient, raw_root: Path, force_fetch: bool) -> dict:
-    overall = cached_weread_api(client, raw_root, "overall.json", "/readdata/detail", {"mode": "overall"}, force_fetch)
-    years = sorted(
-        [
-            {"year": date_parts(int(ts))["year"], "seconds": number_or_zero(seconds)}
-            for ts, seconds in (overall.get("readTimes") or {}).items()
-            if number_or_zero(seconds) > 0
-        ],
-        key=lambda item: item["year"],
-    )
-    annual: dict[int, dict] = {}
-    monthly: dict[str, dict] = {}
-    days: dict[str, dict] = {}
-
-    for item in years:
-        year = item["year"]
-        annual_data = cached_weread_api(
-            client,
-            raw_root,
-            f"annual-{year}.json",
-            "/readdata/detail",
-            {"mode": "annually", "baseTime": timestamp_for_date(f"{year}-01-02")},
-            force_fetch,
-        )
-        annual[year] = annual_data
-        for timestamp, seconds in (annual_data.get("readTimes") or {}).items():
-            if number_or_zero(seconds) <= 0:
-                continue
-            parts = date_parts(int(timestamp))
-            month_key = f"{parts['year']}-{parts['month']:02d}"
-            monthly[month_key] = cached_weread_api(
-                client,
-                raw_root,
-                f"monthly-{month_key}.json",
-                "/readdata/detail",
-                {"mode": "monthly", "baseTime": timestamp_for_date(f"{month_key}-02")},
-                force_fetch,
-            )
-        for timestamp, seconds in (annual_data.get("dailyReadTimes") or {}).items():
-            date = format_date(datetime.fromtimestamp(int(timestamp), TZ))
-            days[date] = {"date": date, "seconds": number_or_zero(seconds), "year": year, "month": date[:7]}
-
-    for month_key, monthly_data in monthly.items():
-        for timestamp, seconds in (monthly_data.get("readTimes") or {}).items():
-            date = format_date(datetime.fromtimestamp(int(timestamp), TZ))
-            days.setdefault(date, {"date": date, "seconds": number_or_zero(seconds), "year": int(date[:4]), "month": month_key})
-
-    return {"overall": overall, "years": years, "annual": annual, "monthly": monthly, "days": days}
 
 
-def cached_weread_api(client: WeReadClient, raw_root: Path, file_name: str, api_name: str, params: dict, force_fetch: bool) -> dict:
-    file_path = raw_root / file_name
-    if file_path.exists() and not force_fetch:
-        return load_json(file_path)
-    if not client.api_key:
-        cached = find_cached_file(Path.cwd(), file_name)
-        if cached:
-            return load_json(cached)
-        raise RuntimeError(f"WEREAD_API_KEY is not set and no cached {file_name} was found.")
-    data = client.api(api_name, params)
-    write_json(file_path, data)
-    return data
-
-
-def build_records(notebooks: list[dict], note_bundle: dict[str, dict], shelf: dict | None, shelf_groups_by_book_id: dict[str, list[str]], reading_bundle: dict) -> dict[str, list[dict]]:
+def build_records(
+    notebooks: list[dict],
+    note_bundle: dict[str, dict],
+    progress_bundle: dict[str, dict],
+    shelf: dict | None,
+    shelf_groups_by_book_id: dict[str, list[str]],
+    reading_bundle: dict,
+) -> dict[str, list[dict]]:
     now = datetime.now(TZ).isoformat()
     shelf_book_ids = shelf_book_id_set(shelf)
     notebooks = filter_notebooks_by_book_ids(notebooks, shelf_book_ids)
-    books = build_book_records(notebooks, note_bundle, shelf, shelf_groups_by_book_id, reading_bundle, shelf_book_ids, now)
+    reading_time_days = build_reading_records(reading_bundle, now)
+    books = build_book_records(notebooks, note_bundle, progress_bundle, shelf, shelf_groups_by_book_id, reading_bundle, shelf_book_ids, now)
     notes = build_note_records(notebooks, note_bundle, shelf_book_ids, now)
-    reading_periods, reading_time_details = build_reading_records(reading_bundle, shelf_book_ids, now)
     return {
         "books": books,
         "notes": notes,
-        "reading_periods": reading_periods,
-        "reading_time_details": reading_time_details,
+        "reading_time_days": reading_time_days,
     }
 
 
 def build_book_records(
     notebooks: list[dict],
     note_bundle: dict[str, dict],
+    progress_bundle: dict[str, dict],
     shelf: dict | None,
     shelf_groups_by_book_id: dict[str, list[str]],
     reading_bundle: dict,
@@ -866,6 +1269,7 @@ def build_book_records(
         if not book_id or book_id not in shelf_book_ids:
             continue
         info = (note_bundle.get(book_id) or {}).get("info") or {}
+        progress = ((progress_bundle.get(book_id) or {}).get("book")) or {}
         book = {**raw_book, **info}
         bookmarks = ((note_bundle.get(book_id) or {}).get("bookmarks") or {}).get("updated") or []
         by_id[book_id] = {
@@ -877,12 +1281,20 @@ def build_book_records(
             "cover": clean_text(book.get("cover") or raw_book.get("cover") or ""),
             "category": clean_text(book.get("category") or ""),
             "shelf_groups": shelf_groups_by_book_id.get(book_id, []),
-            "reading_progress": number_or_zero(notebook.get("readingProgress")),
-            "reading_status": reading_status(notebook, book),
+            "reading_progress": first_number(progress, notebook, "progress", "readingProgress") or 0,
+            "reading_status": reading_status(notebook, book, progress),
             "highlight_count": len(bookmarks) or number_or_zero(notebook.get("noteCount")),
             "review_count": number_or_zero(notebook.get("reviewCount")),
             "bookmark_count": number_or_zero(notebook.get("bookmarkCount")),
             "total_note_count": total_note_count(notebook),
+            "reading_time": first_number(progress, {}, "readingTime", "recordReadingTime") or first_number(book, notebook, "readingTime"),
+            "reading_days": first_number(book, notebook, "totalReadDay"),
+            "start_reading_date": first_date(progress, book, "startReadingTime", "beginReadingDate", "readingBookDate"),
+            "last_reading_date": first_date(progress, book, "updateTime", "lastReadingDate", "readUpdateTime", "lectureReadUpdateTime"),
+            "finish_date": first_date(progress, book, "finishTime", "finishedDate", "finishTime"),
+            "rating": number_or_none(book.get("newRating")),
+            "my_rating": my_rating_label(book, notebook),
+            "intro": clean_text(book.get("intro") or ""),
             "weread_link": f"weread://reading?bId={book_id}",
             "synced_at": synced_at,
         }
@@ -890,22 +1302,33 @@ def build_book_records(
     for book in (shelf or {}).get("books", []):
         book_id = str(book.get("bookId") or "")
         if book_id and book_id in shelf_book_ids and book_id not in by_id:
-            by_id[book_id] = sparse_book_record(book_id, book, shelf_groups_by_book_id, synced_at)
+            progress = ((progress_bundle.get(book_id) or {}).get("book")) or {}
+            by_id[book_id] = sparse_book_record(book_id, book, progress, shelf_groups_by_book_id, synced_at)
 
     for album in (shelf or {}).get("albums", []):
         book_id = str(album.get("albumId") or album.get("bookId") or "")
         if book_id and book_id in shelf_book_ids and book_id not in by_id:
-            by_id[book_id] = sparse_book_record(book_id, album, shelf_groups_by_book_id, synced_at)
+            progress = ((progress_bundle.get(book_id) or {}).get("book")) or {}
+            by_id[book_id] = sparse_book_record(book_id, album, progress, shelf_groups_by_book_id, synced_at)
 
     for book in iter_reading_books(reading_bundle):
         book_id = str(book.get("bookId") or book.get("albumId") or "")
         if book_id and book_id in shelf_book_ids and book_id not in by_id:
-            by_id[book_id] = sparse_book_record(book_id, book, shelf_groups_by_book_id, synced_at)
+            progress = ((progress_bundle.get(book_id) or {}).get("book")) or {}
+            by_id[book_id] = sparse_book_record(book_id, book, progress, shelf_groups_by_book_id, synced_at)
+
+    for book_id, stats in book_reading_stats(reading_bundle).items():
+        if book_id not in by_id:
+            continue
+        record = by_id[book_id]
+        record["reading_time"] = record.get("reading_time") or stats.get("reading_time")
+        if stats.get("intro") and not record.get("intro"):
+            record["intro"] = stats["intro"]
 
     return sorted(by_id.values(), key=lambda record: (record["name"], record["book_id"]))
 
 
-def sparse_book_record(book_id: str, book: dict, shelf_groups_by_book_id: dict[str, list[str]], synced_at: str) -> dict:
+def sparse_book_record(book_id: str, book: dict, progress: dict, shelf_groups_by_book_id: dict[str, list[str]], synced_at: str) -> dict:
     title = clean_text(book.get("title") or book.get("name") or f"Book {book_id}")
     return {
         "key": book_id,
@@ -916,12 +1339,20 @@ def sparse_book_record(book_id: str, book: dict, shelf_groups_by_book_id: dict[s
         "cover": clean_text(book.get("cover") or ""),
         "category": clean_text(book.get("category") or ""),
         "shelf_groups": shelf_groups_by_book_id.get(book_id, []),
-        "reading_progress": 100 if number_or_zero(book.get("finishReading")) else 0,
-        "reading_status": reading_status({}, book),
+        "reading_progress": first_number(progress, {}, "progress") or (100 if number_or_zero(book.get("finishReading")) else 0),
+        "reading_status": reading_status({}, book, progress),
         "highlight_count": 0,
         "review_count": 0,
         "bookmark_count": 0,
         "total_note_count": 0,
+        "reading_time": first_number(progress, {}, "readingTime", "recordReadingTime") or first_number(book, {}, "readingTime"),
+        "reading_days": first_number(book, {}, "totalReadDay"),
+        "start_reading_date": first_date(progress, book, "startReadingTime", "beginReadingDate", "readingBookDate"),
+        "last_reading_date": first_date(progress, book, "updateTime", "lastReadingDate", "readUpdateTime", "lectureReadUpdateTime"),
+        "finish_date": first_date(progress, book, "finishTime", "finishedDate", "finishTime"),
+        "rating": number_or_none(book.get("newRating")),
+        "my_rating": my_rating_label(book, {}),
+        "intro": clean_text(book.get("intro") or ""),
         "weread_link": f"weread://reading?bId={book_id}",
         "synced_at": synced_at,
     }
@@ -936,6 +1367,20 @@ def iter_reading_books(reading_bundle: dict):
             book = item.get("book") or item.get("albumInfo") or {}
             if book:
                 yield book
+
+
+def book_reading_stats(reading_bundle: dict) -> dict[str, dict]:
+    stats: dict[str, dict] = {}
+    for item in (reading_bundle.get("overall") or {}).get("readLongest") or []:
+        book = item.get("book") or item.get("albumInfo") or {}
+        book_id = str(book.get("bookId") or book.get("albumId") or "")
+        if not book_id:
+            continue
+        stats[book_id] = {
+            "reading_time": number_or_none(item.get("readTime")),
+            "intro": clean_text(book.get("intro") or ""),
+        }
+    return stats
 
 
 def build_note_records(notebooks: list[dict], note_bundle: dict[str, dict], shelf_book_ids: set[str], synced_at: str) -> list[dict]:
@@ -953,11 +1398,13 @@ def build_note_records(notebooks: list[dict], note_bundle: dict[str, dict], shel
             note_id = f"highlight:{mark.get('bookmarkId') or book_id + ':' + str(mark.get('chapterUid')) + ':' + str(mark.get('range'))}"
             chapter = chapter_by_uid.get(str(mark.get("chapterUid"))) or {}
             content = clean_text(mark.get("markText") or "")
+            chapter_uid = number_or_none(mark.get("chapterUid"))
+            mark_range = clean_text(mark.get("range") or "")
             records.append({
                 "key": note_id,
                 "note_id": note_id,
                 "name": note_title(content),
-                "type": "Highlight",
+                "type": "划线",
                 "book_id": book_id,
                 "chapter": clean_text(chapter.get("title") or mark.get("chapterName") or ""),
                 "content": content,
@@ -966,6 +1413,15 @@ def build_note_records(notebooks: list[dict], note_bundle: dict[str, dict], shel
                 "created_year": int(created[:4]) if created else None,
                 "created_month": created[:7] if created else "",
                 "star": None,
+                "chapter_uid": chapter_uid,
+                "range": mark_range,
+                "bookmark_id": clean_text(mark.get("bookmarkId") or ""),
+                "review_id": "",
+                "book_version": number_or_none(mark.get("bookVersion")),
+                "color_style": number_or_none(mark.get("colorStyle")),
+                "style": number_or_none(mark.get("style")),
+                "block_id": clean_text(mark.get("blockId") or ""),
+                "position_link": weread_position_link(book_id, chapter_uid, mark_range),
                 "synced_at": synced_at,
             })
         for item in bundle.get("reviews") or []:
@@ -976,11 +1432,13 @@ def build_note_records(notebooks: list[dict], note_bundle: dict[str, dict], shel
             review_id = review.get("reviewId") or review.get("id") or f"{book_id}:{review.get('createTime')}:{hash_text(review.get('content') or '')}"
             content = clean_text(review.get("content") or "")
             related = clean_text(review.get("abstract") or "")
+            chapter_uid = number_or_none(review.get("chapterUid"))
+            review_range = clean_text(review.get("range") or "")
             records.append({
                 "key": f"review:{review_id}",
                 "note_id": f"review:{review_id}",
                 "name": note_title(content or related),
-                "type": "Review",
+                "type": "想法",
                 "book_id": book_id,
                 "chapter": clean_text(review.get("chapterName") or "整本书"),
                 "content": content,
@@ -989,18 +1447,29 @@ def build_note_records(notebooks: list[dict], note_bundle: dict[str, dict], shel
                 "created_year": int(created[:4]) if created else None,
                 "created_month": created[:7] if created else "",
                 "star": number_or_none(review.get("star")),
+                "chapter_uid": chapter_uid,
+                "range": review_range,
+                "bookmark_id": "",
+                "review_id": clean_text(review.get("reviewId") or review.get("id") or ""),
+                "book_version": number_or_none(review.get("bookVersion")),
+                "color_style": number_or_none(review.get("colorStyle")),
+                "style": number_or_none(review.get("style")),
+                "block_id": clean_text(review.get("blockId") or ""),
+                "position_link": weread_position_link(book_id, chapter_uid, review_range),
                 "synced_at": synced_at,
             })
     return records
 
 
-def build_reading_records(reading_bundle: dict, shelf_book_ids: set[str], synced_at: str) -> tuple[list[dict], list[dict]]:
-    reading_time_details: list[dict] = []
+def build_reading_records(reading_bundle: dict, synced_at: str) -> list[dict]:
+    reading_time_days: list[dict] = []
     for date, item in sorted((reading_bundle.get("days") or {}).items()):
         seconds = number_or_zero(item.get("seconds"))
         if seconds <= 0:
             continue
-        reading_time_details.append({
+        week_key = iso_week(date)
+        level = heat_level(seconds)
+        row = {
             "key": f"day:{date}",
             "detail_id": f"day:{date}",
             "name": date,
@@ -1009,6 +1478,8 @@ def build_reading_records(reading_bundle: dict, shelf_book_ids: set[str], synced
             "date": date,
             "year_key": date[:4],
             "month_key": date[:7],
+            "week_key": week_key,
+            "date_key": date,
             "period_key": date,
             "book_id": "",
             "book_title": "",
@@ -1019,36 +1490,36 @@ def build_reading_records(reading_bundle: dict, shelf_book_ids: set[str], synced
             "duration_text": format_duration(seconds),
             "rank": None,
             "tags": "",
+            "heat_level": level,
+            "heat_cell": heat_cell(level),
+            "heat_label": heat_label(level),
             "synced_at": synced_at,
-        })
-
-    periods: list[dict] = []
-    overall = reading_bundle.get("overall") or {}
-    periods.append(period_record("overall", "Overall", "", "", overall, synced_at))
-    reading_time_details.extend(book_time_detail_records("overall", "Overall", overall.get("readLongest") or [], shelf_book_ids, synced_at))
-
-    for year, data in sorted((reading_bundle.get("annual") or {}).items()):
-        key = str(year)
-        periods.append(period_record(key, "Year", f"{year}-01-01", f"{year}-12-31", data, synced_at))
-        reading_time_details.extend(book_time_detail_records(key, "Year", data.get("readLongest") or [], shelf_book_ids, synced_at))
-
-    for month_key, data in sorted((reading_bundle.get("monthly") or {}).items()):
-        periods.append(period_record(month_key, "Month", f"{month_key}-01", month_end(month_key), data, synced_at))
-        reading_time_details.extend(book_time_detail_records(month_key, "Month", data.get("readLongest") or [], shelf_book_ids, synced_at))
-
-    return periods, reading_time_details
+        }
+        row.update(reading_time_dashboard_fields(row))
+        reading_time_days.append(row)
+    return reading_time_days
 
 
-def period_record(key: str, period_type: str, start_date: str, end_date: str, data: dict, synced_at: str) -> dict:
-    return {
+def period_record(key: str, period_type: str, start_date: str, end_date: str, data: dict, synced_at: str, day_seconds: dict[str, int] | None = None) -> dict:
+    seconds_by_day = period_day_seconds(key, period_type, day_seconds or {})
+    total_seconds = sum(seconds_by_day.values()) or number_or_zero(data.get("totalReadTime"))
+    level = heat_level(total_seconds) if period_type == "Day" else None
+    record = {
         "key": key,
         "name": {"overall": "Overall"}.get(key, key),
         "period_key": key,
         "period_type": period_type,
         "start_date": start_date,
         "end_date": end_date,
+        "total_read_seconds": total_seconds,
+        "read_days": len([seconds for seconds in seconds_by_day.values() if seconds > 0]),
+        "duration_text": format_duration(total_seconds) if total_seconds else "",
+        "heatmap": period_heatmap(key, period_type, seconds_by_day),
+        "heat_level": level,
         "synced_at": synced_at,
     }
+    record.update(period_dashboard_fields(key, period_type))
+    return record
 
 
 def book_time_detail_records(period_key: str, period_type: str, items: list[dict], shelf_book_ids: set[str], synced_at: str) -> list[dict]:
@@ -1071,7 +1542,7 @@ def book_time_detail_records(period_key: str, period_type: str, items: list[dict
             "Year": f"book:year:{period_key}:{book_id}",
             "Overall": f"book:overall:{book_id}",
         }.get(period_type, f"book:{period_key}:{book_id}")
-        rows.append({
+        row = {
             "key": detail_id,
             "detail_id": detail_id,
             "name": {"Overall": "Overall"}.get(period_key, period_key),
@@ -1080,6 +1551,8 @@ def book_time_detail_records(period_key: str, period_type: str, items: list[dict
             "date": "",
             "year_key": period_key if period_type == "Year" else period_key[:4] if period_type == "Month" else "",
             "month_key": period_key if period_type == "Month" else "",
+            "week_key": "",
+            "date_key": "",
             "period_key": period_key,
             "book_id": book_id,
             "book_title": title,
@@ -1090,8 +1563,13 @@ def book_time_detail_records(period_key: str, period_type: str, items: list[dict
             "duration_text": format_duration(seconds),
             "rank": rank,
             "tags": "、".join(item.get("tags") or []),
+            "heat_level": None,
+            "heat_cell": "",
+            "heat_label": "",
             "synced_at": synced_at,
-        })
+        }
+        row.update(reading_time_dashboard_fields(row))
+        rows.append(row)
     return rows
 
 
@@ -1110,6 +1588,14 @@ def book_properties(record: dict) -> dict:
         "想法数": number_prop(record["review_count"]),
         "书签数": number_prop(record["bookmark_count"]),
         "笔记总数": number_prop(record["total_note_count"]),
+        "阅读时长": number_prop(record.get("reading_time")),
+        "阅读天数": number_prop(record.get("reading_days")),
+        "开始阅读时间": date_prop(record.get("start_reading_date")),
+        "最后阅读时间": date_prop(record.get("last_reading_date")),
+        "完成时间": date_prop(record.get("finish_date")),
+        "评分": number_prop(record.get("rating")),
+        "我的评分": select_prop(record.get("my_rating") or ""),
+        "简介": rich_text_prop(record.get("intro") or ""),
         "微信读书链接": url_prop(record["weread_link"]),
         "来源": select_prop("WeRead"),
         "最后同步": date_prop(record["synced_at"], is_datetime=True),
@@ -1129,6 +1615,15 @@ def note_properties(record: dict, index: PageIndex | None) -> dict:
         "创建年份": number_prop(record["created_year"]),
         "创建月份": rich_text_prop(record["created_month"]),
         "评分": number_prop(record["star"]),
+        "chapterUid": number_prop(record.get("chapter_uid")),
+        "range": rich_text_prop(record.get("range")),
+        "bookmarkId": rich_text_prop(record.get("bookmark_id")),
+        "reviewId": rich_text_prop(record.get("review_id")),
+        "bookVersion": number_prop(record.get("book_version")),
+        "colorStyle": number_prop(record.get("color_style")),
+        "style": number_prop(record.get("style")),
+        "blockId": rich_text_prop(record.get("block_id")),
+        "微信读书位置链接": url_prop(record.get("position_link")),
         "来源": select_prop("WeRead"),
         "最后同步": date_prop(record["synced_at"], is_datetime=True),
     }
@@ -1144,6 +1639,18 @@ def reading_period_properties(record: dict) -> dict:
         "周期类型": select_prop(record["period_type"]),
         "开始日期": date_prop(record["start_date"]),
         "结束日期": date_prop(record["end_date"]),
+        "总阅读秒数": number_prop(record.get("total_read_seconds")),
+        "阅读天数": number_prop(record.get("read_days")),
+        "总阅读时长": rich_text_prop(record.get("duration_text")),
+        "阅读热力图": rich_text_prop(record.get("heatmap")),
+        "热力等级": number_prop(record.get("heat_level")),
+        "年份": number_prop(record.get("year")),
+        "月份": number_prop(record.get("month")),
+        "周序号": number_prop(record.get("week")),
+        "月份键": rich_text_prop(record.get("month_key")),
+        "周键": rich_text_prop(record.get("week_key")),
+        "排序键": rich_text_prop(record.get("sort_key")),
+        "是否当前周期": checkbox_prop(record.get("is_current_period")),
         "来源": select_prop("WeRead"),
         "最后同步": date_prop(record["synced_at"], is_datetime=True),
     }
@@ -1158,6 +1665,8 @@ def reading_time_detail_properties(record: dict, index: PageIndex | None) -> dic
         "日期": date_prop(record["date"]),
         "年份键": rich_text_prop(record["year_key"]),
         "月份键": rich_text_prop(record["month_key"]),
+        "周键": rich_text_prop(record.get("week_key")),
+        "日期键": rich_text_prop(record.get("date_key")),
         "周期键": rich_text_prop(record["period_key"]),
         "书籍ID": rich_text_prop(record["book_id"]),
         "书名": rich_text_prop(record["book_title"]),
@@ -1167,16 +1676,20 @@ def reading_time_detail_properties(record: dict, index: PageIndex | None) -> dic
         "阅读小时": number_prop(record["read_hours"]),
         "时长": rich_text_prop(record["duration_text"]),
         "排名": number_prop(record["rank"]),
+        "年份": number_prop(record.get("year")),
+        "月份": number_prop(record.get("month")),
+        "排序键": rich_text_prop(record.get("sort_key")),
+        "是否当前年": checkbox_prop(record.get("is_current_year")),
+        "是否当前月": checkbox_prop(record.get("is_current_month")),
         "标签": rich_text_prop(record["tags"]),
+        "热力等级": number_prop(record.get("heat_level")),
+        "热力图": rich_text_prop(record.get("heat_cell")),
+        "热力标签": select_prop(record.get("heat_label") or ""),
         "来源": select_prop("WeRead"),
         "最后同步": date_prop(record["synced_at"], is_datetime=True),
     }
     if index and record.get("book_id") in index.books:
         props["书籍"] = relation_prop([index.books[record["book_id"]]])
-    if index and record.get("year_key") in index.reading_periods:
-        props["年"] = relation_prop([index.reading_periods[record["year_key"]]])
-    if index and record.get("month_key") in index.reading_periods:
-        props["月"] = relation_prop([index.reading_periods[record["month_key"]]])
     return props
 
 
@@ -1189,6 +1702,8 @@ def reading_time_detail_icon_url(record: dict) -> str:
 def reading_period_icon_url(record: dict) -> str:
     period_key = record.get("period_key") or record.get("key") or ""
     period_type = record.get("period_type") or period_type_from_key(period_key)
+    if period_type == "Day" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", period_key):
+        return wolai_icon_url(2, date=period_key)
     if period_type == "Month" and re.fullmatch(r"\d{4}-\d{2}", period_key):
         return wolai_icon_url(4, date=f"{period_key}-15")
     if period_type == "Year" and re.fullmatch(r"\d{4}", period_key):
@@ -1230,14 +1745,14 @@ def book_notes_body_hash(notes: list[dict]) -> str:
 
 def book_notes_blocks(notes: list[dict], body_hash: str) -> list[dict]:
     blocks: list[dict] = []
-    highlights = [note for note in notes if note.get("type") == "Highlight"]
-    reviews = [note for note in notes if note.get("type") != "Highlight"]
+    highlights = [note for note in notes if note.get("type") == "划线"]
+    thoughts = [note for note in notes if note.get("type") == "想法"]
     if highlights:
         blocks.append(heading_block(2, "划线"))
         blocks.extend(note_callout_block(note) for note in highlights)
-    if reviews:
-        blocks.append(heading_block(2, "笔记"))
-        blocks.extend(note_callout_block(note) for note in reviews)
+    if thoughts:
+        blocks.append(heading_block(2, "想法"))
+        blocks.extend(note_callout_block(note) for note in thoughts)
     return blocks
 
 
@@ -1262,6 +1777,22 @@ def note_callout_block(note: dict) -> dict:
             "children": children,
         },
     }
+
+
+def legacy_book_notes_callout_blocks(children: list[dict], notes: list[dict]) -> list[dict]:
+    note_chapters = {note.get("chapter") or "未分章节" for note in notes}
+    legacy_blocks: list[dict] = []
+    for block in children:
+        block_type = block.get("type") or ""
+        text = block_plain_text(block)
+        if block_type != "callout":
+            continue
+        callout = block.get("callout") or {}
+        if callout.get("color") not in LEGACY_BOOK_NOTES_CALLOUT_COLORS:
+            continue
+        if text in note_chapters:
+            legacy_blocks.append(block)
+    return legacy_blocks
 
 
 def managed_book_notes_section(children: list[dict]) -> dict | None:
@@ -1295,7 +1826,12 @@ def safe_delete_block(notion: NotionClient, block_id: str) -> None:
         notion.delete_block(block_id)
     except RuntimeError as exc:
         message = str(exc)
-        if "HTTP 404" not in message and "Could not find block" not in message and "Can't edit block that is archived" not in message:
+        if (
+            "HTTP 404" not in message
+            and "Could not find block" not in message
+            and "Can't edit block that is archived" not in message
+            and "archived ancestor" not in message
+        ):
             raise
 
 
@@ -1355,6 +1891,8 @@ def block_plain_text(block: dict) -> str:
 
 
 def period_type_from_key(period_key: str) -> str:
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", period_key):
+        return "Day"
     if re.fullmatch(r"\d{4}-\d{2}", period_key):
         return "Month"
     if re.fullmatch(r"\d{4}", period_key):
@@ -1396,7 +1934,13 @@ def number_prop(value) -> dict:
 
 
 def select_prop(value: str) -> dict:
+    if not value:
+        return {"select": None}
     return {"select": {"name": value}}
+
+
+def checkbox_prop(value) -> dict:
+    return {"checkbox": bool(value)}
 
 
 def date_prop(value: str | None, is_datetime: bool = False) -> dict:
@@ -1411,14 +1955,18 @@ def relation_prop(page_ids: list[str]) -> dict:
     return {"relation": [{"id": page_id} for page_id in page_ids if page_id]}
 
 
+def plain_text_from_rich_text(chunks: list[dict]) -> str:
+    return "".join(chunk.get("plain_text") or "" for chunk in chunks)
+
+
 def page_title(page: dict, property_name: str) -> str:
     chunks = ((page.get("properties") or {}).get(property_name) or {}).get("title") or []
-    return "".join(chunk.get("plain_text") or "" for chunk in chunks)
+    return plain_text_from_rich_text(chunks)
 
 
 def page_rich_text(page: dict, property_name: str) -> str:
     chunks = ((page.get("properties") or {}).get(property_name) or {}).get("rich_text") or []
-    return "".join(chunk.get("plain_text") or "" for chunk in chunks)
+    return plain_text_from_rich_text(chunks)
 
 
 def page_select(page: dict, property_name: str) -> str:
@@ -1431,19 +1979,42 @@ def load_notion_ids(config_path: str) -> dict[str, str]:
     ids = dict(DEFAULT_NOTION_IDS)
     if config_path:
         ids.update(load_json(Path(config_path)))
+    else:
+        user_config = Path.home() / ".weread-notion-ids.json"
+        if user_config.exists():
+            ids.update(load_json(user_config))
+        else:
+            generated = find_cached_file(Path.cwd(), GENERATED_NOTION_IDS_FILE)
+            if generated:
+                ids.update(load_json(generated))
     return ids
 
 
 def write_records(records_root: Path, records: dict[str, list[dict]]) -> None:
+    generated_buckets = set(DEFAULT_NOTION_IDS) | LEGACY_BUCKETS | ACTIVE_BUCKETS
+    for bucket in generated_buckets - set(records):
+        stale_path = records_root / f"{bucket}.json"
+        if stale_path.exists():
+            stale_path.unlink()
     for name, values in records.items():
         write_json(records_root / f"{name}.json", values)
 
 
 def parse_only_buckets(value: str) -> set[str]:
     buckets = {item.strip() for item in value.split(",") if item.strip()}
-    unknown = buckets - set(DEFAULT_NOTION_IDS) - LEGACY_BUCKETS
+    unknown = buckets - set(DEFAULT_NOTION_IDS) - ACTIVE_BUCKETS - LEGACY_BUCKETS
     if unknown:
         raise SystemExit(f"Unknown --only-buckets value: {', '.join(sorted(unknown))}")
+    return buckets
+
+
+def parse_reset_buckets(value: str) -> set[str]:
+    if not value.strip():
+        return set(ACTIVE_BUCKETS)
+    buckets = parse_only_buckets(value)
+    legacy = buckets & LEGACY_BUCKETS
+    if legacy:
+        raise SystemExit(f"Legacy buckets cannot be reset with --reset-buckets: {', '.join(sorted(legacy))}")
     return buckets
 
 
@@ -1453,149 +2024,224 @@ def select_sync_records(records: dict[str, list[dict]], selected_buckets: set[st
     return {name: (values if name in selected_buckets else []) for name, values in records.items()}
 
 
-def load_reviews_from_raw(raw_root: Path, book_id: str) -> list[dict]:
-    files = sorted(
-        raw_root.glob(f"reviews.{book_id}.page-*.json"),
-        key=lambda p: int(re.search(r"page-(\d+)", p.name).group(1)) if re.search(r"page-(\d+)", p.name) else 0,
+def should_sync_heatmap(skip_heatmap: bool, selected_buckets: set[str]) -> bool:
+    if skip_heatmap:
+        return False
+    return not selected_buckets or "reading_time_days" in selected_buckets
+
+
+def render_reading_heatmap_artifacts(records_root: Path, data_root: Path, year: int) -> dict:
+    import render_reading_heatmap as heatmap
+
+    input_path = records_root / "reading_time_days.json"
+    day_values = heatmap.load_day_values(input_path)
+    values_by_day = {
+        value.day: value.seconds
+        for value in day_values
+        if value.day.year == year and value.seconds > 0
+    }
+    minutes = [int(round(seconds / 60)) for seconds in values_by_day.values()]
+    thresholds = heatmap.minute_thresholds(minutes, None)
+    svg_path = data_root / f"reading-heatmap-{year}.svg"
+    png_path = data_root / f"reading-heatmap-{year}.png"
+    json_path = data_root / f"github-poster-reading-{year}.json"
+    title = f"{year} WeRead Reading Heatmap"
+
+    json_path.write_text(
+        json.dumps(heatmap.github_json(values_by_day, year), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
-    reviews: list[dict] = []
-    for file_path in files:
-        data = load_json(file_path)
-        reviews.extend(data.get("reviews") or [])
-    return reviews
+    svg_path.write_text(
+        heatmap.render_svg(
+            values_by_day=values_by_day,
+            year=year,
+            title=title,
+            me="WeRead",
+            thresholds=thresholds,
+            cell_size=12,
+            cell_gap=3,
+            track_color=heatmap.DEFAULT_COLORS["empty"],
+            special_color1=heatmap.DEFAULT_COLORS["level3"],
+            special_color2=heatmap.DEFAULT_COLORS["level4"],
+        ),
+        encoding="utf-8",
+    )
+    png_written = heatmap.render_png(
+        values_by_day=values_by_day,
+        year=year,
+        title=title,
+        me="WeRead",
+        thresholds=thresholds,
+        cell_size=12,
+        cell_gap=3,
+        track_color=heatmap.DEFAULT_COLORS["empty"],
+        special_color1=heatmap.DEFAULT_COLORS["level3"],
+        special_color2=heatmap.DEFAULT_COLORS["level4"],
+        output=png_path,
+    )
+    image_path = png_path if png_written else svg_path
+    summary = {
+        "year": year,
+        "input": str(input_path),
+        "svg": str(svg_path),
+        "json": str(json_path),
+        "image": str(image_path),
+        "readingDays": sum(1 for value in values_by_day.values() if value > 0),
+    }
+    if png_written:
+        summary["png"] = str(png_path)
+    else:
+        summary["png"] = ""
+        summary["pngSkipped"] = "Pillow is not installed"
+    print(f"Rendered reading heatmap: {image_path}", flush=True)
+    return summary
 
 
-def build_shelf_groups_by_book_id(shelf: dict | None) -> dict[str, list[str]]:
-    by_book_id: dict[str, list[str]] = {}
-    for archive in (shelf or {}).get("archive", []):
-        group_name = clean_text(archive.get("name", ""))
-        if not group_name:
+def sync_reading_heatmap_to_dashboard(
+    notion: NotionClient,
+    database_ids: dict[str, str],
+    heatmap_summary: dict,
+    year: int,
+    dashboard_page_id: str,
+    heading_text: str = "",
+) -> dict:
+    image_path = Path(heatmap_summary["image"])
+    if not image_path.exists():
+        raise FileNotFoundError(image_path)
+    page_id = dashboard_page_id or configured_dashboard_page_id(database_ids) or infer_reading_dashboard_page_id(notion, database_ids)
+    heading_text = heading_text or f"{year} 阅读热力图"
+    removed = remove_existing_heatmap_blocks(notion, page_id, heading_text)
+    content_type = mimetypes.guess_type(str(image_path))[0] or "image/png"
+    upload_id = notion.create_file_upload(image_path.name, content_type)
+    notion.send_file_upload(upload_id, image_path, content_type)
+    notion.request(
+        "PATCH",
+        f"/blocks/{page_id}/children",
+        {
+            "children": [
+                heading_block(2, heading_text),
+                {"type": "image", "image": {"type": "file_upload", "file_upload": {"id": upload_id}}},
+            ]
+        },
+        notion_version=NOTION_FILE_UPLOAD_VERSION,
+    )
+    print(f"Inserted reading heatmap into dashboard page {page_id}; removed old blocks: {removed}", flush=True)
+    return {"pageId": page_id, "image": str(image_path), "removedBlocks": removed}
+
+
+def configured_dashboard_page_id(database_ids: dict[str, str]) -> str:
+    for key in ("reading_dashboard", "reading_dashboard_page", "reading_dashboard_page_id", "dashboard", "dashboard_page", "dashboard_page_id"):
+        value = clean_text(database_ids.get(key) or "")
+        if value:
+            return value
+    return ""
+
+
+def infer_reading_dashboard_page_id(notion: NotionClient, database_ids: dict[str, str]) -> str:
+    database_id = database_ids.get("reading_time_days") or database_ids.get("reading_time_details") or ""
+    if not database_id:
+        raise RuntimeError("reading_time_days database id is missing; cannot infer dashboard page.")
+    database = notion.retrieve_database(database_id)
+    parent = database.get("parent") or {}
+    if parent.get("type") == "page_id" and parent.get("page_id"):
+        return parent["page_id"]
+    raise RuntimeError(f"Could not infer dashboard page from reading_time_days parent: {parent}")
+
+
+def remove_existing_heatmap_blocks(notion: NotionClient, page_id: str, heading_text: str) -> int:
+    children = notion.list_block_children(page_id)
+    removed = 0
+    index = 0
+    while index < len(children):
+        block = children[index]
+        if block.get("type") == "heading_2" and block_plain_text(block) == heading_text:
+            safe_delete_block(notion, block["id"])
+            removed += 1
+            next_index = index + 1
+            if next_index < len(children) and children[next_index].get("type") == "image":
+                safe_delete_block(notion, children[next_index]["id"])
+                removed += 1
+            index = next_index + 1
             continue
-        for book_id in archive.get("bookIds") or []:
-            by_book_id.setdefault(str(book_id), []).append(group_name)
-    return by_book_id
+        index += 1
+    return removed
 
 
-def shelf_book_id_set(shelf: dict | None) -> set[str]:
-    ids: set[str] = set()
-    for book in (shelf or {}).get("books", []):
-        book_id = str(book.get("bookId") or "")
-        if book_id:
-            ids.add(book_id)
-    for album in (shelf or {}).get("albums", []):
-        album_id = str(album.get("albumId") or album.get("bookId") or "")
-        if album_id:
-            ids.add(album_id)
-    for archive in (shelf or {}).get("archive", []):
-        for book_id in archive.get("bookIds") or []:
-            if book_id:
-                ids.add(str(book_id))
-        for album_id in archive.get("albumIds") or []:
-            if album_id:
-                ids.add(str(album_id))
-    return ids
 
-
-def filter_notebooks_by_book_ids(notebooks: list[dict], book_ids: set[str]) -> list[dict]:
-    if not book_ids:
-        return []
-    filtered = []
-    for notebook in notebooks:
-        raw_book = notebook.get("book") or {}
-        book_id = str(notebook.get("bookId") or raw_book.get("bookId") or "")
-        if book_id in book_ids:
-            filtered.append(notebook)
-    return filtered
-
-
-def find_cached_file(workspace_root: Path, file_name: str) -> Path | None:
-    data_root = workspace_root / "weread-reading-data"
-    if not data_root.exists():
-        return None
-    matches = sorted(data_root.glob(f"**/{file_name}"), reverse=True)
-    return matches[0] if matches else None
-
-
-def total_note_count(notebook: dict) -> int:
-    return number_or_zero(notebook.get("reviewCount")) + number_or_zero(notebook.get("noteCount")) + number_or_zero(notebook.get("bookmarkCount"))
-
-
-def reading_status(notebook: dict, book: dict) -> str:
-    if number_or_zero(notebook.get("markedStatus")) == 1 or number_or_zero(book.get("finishReading")) == 1:
+def reading_status(notebook: dict, book: dict, progress_book: dict | None = None) -> str:
+    progress_book = progress_book or {}
+    marked_status = number_or_zero(first_non_empty(book, notebook, "markedStatus"))
+    if (
+        number_or_zero(progress_book.get("finishTime")) > 0
+        or number_or_zero(progress_book.get("progress")) >= 100
+        or marked_status == 4
+        or number_or_zero(book.get("finishReading")) == 1
+    ):
         return "已读"
-    progress = number_or_zero(notebook.get("readingProgress"))
+    progress = number_or_zero(first_non_empty(progress_book, notebook, "progress", "readingProgress"))
     if progress >= 100:
         return "已读"
-    if progress > 0 or number_or_zero(book.get("readUpdateTime")) > 0 or number_or_zero(book.get("lectureReadUpdateTime")) > 0:
+    if (
+        number_or_zero(progress_book.get("isStartReading")) == 1
+        or progress > 0
+        or number_or_zero(first_non_empty(progress_book, book, "readingTime", "recordReadingTime")) >= 60
+        or number_or_zero(first_non_empty(progress_book, book, "updateTime", "readUpdateTime", "lectureReadUpdateTime")) > 0
+        or number_or_zero(book.get("readUpdateTime")) > 0
+        or number_or_zero(book.get("lectureReadUpdateTime")) > 0
+    ):
         return "在读"
     return "未读"
 
 
-def number_or_zero(value) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return 0
+def first_non_empty(primary: dict, secondary: dict, *keys: str):
+    for source in (primary, secondary):
+        for key in keys:
+            value = source.get(key)
+            if value not in (None, "", []):
+                return value
+    return None
 
 
-def number_or_none(value) -> int | None:
-    try:
-        number = int(float(value))
-    except (TypeError, ValueError):
-        return None
-    return None if number < 0 else number
+def first_number(primary: dict, secondary: dict, *keys: str) -> int | None:
+    value = first_non_empty(primary, secondary, *keys)
+    return number_or_none(value)
 
 
-def clean_text(value) -> str:
-    return str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+def first_date(primary: dict, secondary: dict, *keys: str) -> str:
+    for source in (primary, secondary):
+        for key in keys:
+            value = source.get(key)
+            if value in (None, "", []):
+                continue
+            parsed = date_from_maybe_timestamp(value)
+            if parsed:
+                return parsed
+    return ""
 
 
-def note_title(text: str) -> str:
-    summary = re.sub(r"\s+", " ", clean_text(text))[:60]
-    return summary or "笔记"
-
-
-def hash_text(value: str) -> str:
-    total = 0
-    for char in value:
-        total = (total * 131 + ord(char)) % 1_000_000_007
-    return str(total)
-
-
-def truncate(value: str, limit: int) -> str:
-    text = str(value or "")
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def text_chunks(value: str, chunk_size: int, max_chunks: int) -> list[str]:
-    text = str(value or "")
-    if not text:
-        return []
-    chunks = [text[index : index + chunk_size] for index in range(0, len(text), chunk_size)]
-    if len(chunks) > max_chunks:
-        chunks = chunks[:max_chunks]
-        chunks[-1] = chunks[-1][: max(1, chunk_size - 1)] + "…"
-    return chunks
-
-
-def list_chunks(values: list, chunk_size: int) -> list[list]:
-    return [values[index : index + chunk_size] for index in range(0, len(values), chunk_size)]
-
-
-def date_from_timestamp(value) -> str:
-    seconds = number_or_zero(value)
-    if seconds <= 0:
-        return ""
-    return format_date(datetime.fromtimestamp(seconds, TZ))
-
-
-def timestamp_for_date(date: str) -> int:
-    return int(datetime.fromisoformat(f"{date}T00:00:00+08:00").timestamp())
-
-
-def date_parts(timestamp: int) -> dict[str, int]:
-    date = datetime.fromtimestamp(timestamp, TZ)
-    return {"year": date.year, "month": date.month, "day": date.day}
+def my_rating_label(book: dict, notebook: dict) -> str:
+    detail = book.get("newRatingDetail") or notebook.get("newRatingDetail") or {}
+    rating = clean_text(detail.get("myRating") or detail.get("myRatingText") or "")
+    mapping = {
+        "poor": "⭐️",
+        "fair": "⭐️⭐️⭐️",
+        "good": "⭐️⭐️⭐️⭐️⭐️",
+        "1": "⭐️",
+        "3": "⭐️⭐️⭐️",
+        "5": "⭐️⭐️⭐️⭐️⭐️",
+    }
+    if rating in mapping:
+        return mapping[rating]
+    numeric = number_or_none(detail.get("myRating") or book.get("myRating") or notebook.get("myRating"))
+    if numeric:
+        if numeric <= 2:
+            return "⭐️"
+        if numeric <= 4:
+            return "⭐️⭐️⭐️"
+        return "⭐️⭐️⭐️⭐️⭐️"
+    if reading_status(notebook, book) == "已读":
+        return "未评分"
+    return ""
 
 
 def month_end(month_key: str) -> str:
@@ -1611,17 +2257,160 @@ def iso_week(date: str) -> str:
     return f"{year}-W{week:02d}"
 
 
-def heat_level(seconds) -> int:
-    seconds = number_or_zero(seconds)
-    if seconds <= 0:
-        return 0
-    if seconds < 15 * 60:
-        return 1
-    if seconds < 45 * 60:
-        return 2
-    if seconds < 90 * 60:
-        return 3
-    return 4
+def current_period_keys() -> dict[str, str]:
+    today = datetime.now(TZ)
+    date_key = format_date(today)
+    return {
+        "year": date_key[:4],
+        "month": date_key[:7],
+        "week": iso_week(date_key),
+        "day": date_key,
+    }
+
+
+def period_dashboard_fields(period_key: str, period_type: str) -> dict:
+    current = current_period_keys()
+    year = None
+    month = None
+    week = None
+    month_key = ""
+    week_key = ""
+    sort_key = period_key
+    if period_type == "Year" and re.fullmatch(r"\d{4}", period_key):
+        year = int(period_key)
+    elif period_type == "Month" and re.fullmatch(r"\d{4}-\d{2}", period_key):
+        year = int(period_key[:4])
+        month = int(period_key[5:7])
+        month_key = period_key
+    elif period_type == "Week" and re.fullmatch(r"\d{4}-W\d{2}", period_key):
+        year = int(period_key[:4])
+        week = int(period_key[-2:])
+        week_key = period_key
+        start_date, _ = iso_week_range(period_key)
+        month_key = start_date[:7]
+        sort_key = start_date
+    elif period_type == "Day" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", period_key):
+        year = int(period_key[:4])
+        month = int(period_key[5:7])
+        month_key = period_key[:7]
+        week_key = iso_week(period_key)
+    elif period_type == "Overall":
+        sort_key = "0000-overall"
+
+    current_key_by_type = {
+        "Year": current["year"],
+        "Month": current["month"],
+        "Week": current["week"],
+        "Day": current["day"],
+    }
+    return {
+        "year": year,
+        "month": month,
+        "week": week,
+        "month_key": month_key,
+        "week_key": week_key,
+        "sort_key": sort_key,
+        "is_current_period": current_key_by_type.get(period_type) == period_key,
+    }
+
+
+def reading_time_dashboard_fields(record: dict) -> dict:
+    current = current_period_keys()
+    year_key = clean_text(record.get("year_key") or "")
+    month_key = clean_text(record.get("month_key") or "")
+    date_key = clean_text(record.get("date_key") or "")
+    period_key = clean_text(record.get("period_key") or "")
+    sort_key = date_key or period_key
+    year = int(year_key) if re.fullmatch(r"\d{4}", year_key) else None
+    month = int(month_key[5:7]) if re.fullmatch(r"\d{4}-\d{2}", month_key) else None
+    return {
+        "year": year,
+        "month": month,
+        "sort_key": sort_key,
+        "is_current_year": year_key == current["year"],
+        "is_current_month": month_key == current["month"],
+    }
+
+
+def iso_week_range(period_key: str) -> tuple[str, str]:
+    monday = datetime.fromisoformat(iso_week_monday(period_key))
+    sunday = monday + timedelta(days=6)
+    return monday.strftime("%Y-%m-%d"), sunday.strftime("%Y-%m-%d")
+
+
+def period_day_seconds(period_key: str, period_type: str, day_seconds: dict[str, int]) -> dict[str, int]:
+    if not day_seconds:
+        return {}
+    if period_type == "Day":
+        return {period_key: day_seconds.get(period_key, 0)} if period_key in day_seconds else {}
+    if period_type == "Week":
+        start_date, end_date = iso_week_range(period_key)
+        return {
+            date: seconds
+            for date, seconds in day_seconds.items()
+            if start_date <= date <= end_date
+        }
+    if period_type == "Month":
+        return {date: seconds for date, seconds in day_seconds.items() if date.startswith(f"{period_key}-")}
+    if period_type == "Year":
+        return {date: seconds for date, seconds in day_seconds.items() if date.startswith(f"{period_key}-")}
+    return day_seconds if period_key == "overall" else {}
+
+
+def period_heatmap(period_key: str, period_type: str, seconds_by_day: dict[str, int]) -> str:
+    if not seconds_by_day:
+        return ""
+    if period_type == "Day":
+        return heat_cell(heat_level(next(iter(seconds_by_day.values()))))
+    if period_type == "Week":
+        start_date, _ = iso_week_range(period_key)
+        start = datetime.fromisoformat(start_date)
+        return "".join(heat_cell(heat_level(seconds_by_day.get((start + timedelta(days=offset)).strftime("%Y-%m-%d"), 0))) for offset in range(7))
+    if period_type == "Month":
+        start = datetime.fromisoformat(f"{period_key}-01")
+        days = int(month_end(period_key)[-2:])
+        cells = [
+            heat_cell(heat_level(seconds_by_day.get((start + timedelta(days=offset)).strftime("%Y-%m-%d"), 0)))
+            for offset in range(days)
+        ]
+        return "\n".join("".join(cells[index : index + 7]) for index in range(0, len(cells), 7))
+    if period_type == "Year":
+        rows = []
+        for month in range(1, 13):
+            month_key = f"{period_key}-{month:02d}"
+            row = period_heatmap(month_key, "Month", {date: seconds for date, seconds in seconds_by_day.items() if date.startswith(f"{month_key}-")})
+            rows.append(f"{month:02d} {row.replace(chr(10), ' ')}")
+        return "\n".join(rows)
+    return ""
+
+
+def heat_cell(level: int) -> str:
+    return ["□", "▁", "▃", "▅", "█"][max(0, min(4, int(level)))]
+
+
+def heat_label(level: int) -> str:
+    return {
+        0: "0 无阅读",
+        1: "1 轻度",
+        2: "2 中等",
+        3: "3 较高",
+        4: "4 很高",
+    }[max(0, min(4, int(level)))]
+
+
+def weread_position_link(book_id: str, chapter_uid: int | None, range_value: str) -> str:
+    if not book_id or chapter_uid is None or not range_value:
+        return ""
+    match = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", range_value)
+    if not match:
+        return ""
+    params = {
+        "bId": book_id,
+        "chapterUid": str(chapter_uid),
+        "rangeStart": match.group(1),
+        "rangeEnd": match.group(2),
+    }
+    return "weread://reading?" + urllib.parse.urlencode(params)
 
 
 def note_heat_level(count: int) -> int:
@@ -1636,26 +2425,78 @@ def note_heat_level(count: int) -> int:
     return 4
 
 
-def format_duration(value) -> str:
-    seconds = max(0, number_or_zero(value))
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    if hours:
-        return f"{hours}小时{minutes}分钟"
-    return f"{minutes}分钟"
+class TeeStream:
+    def __init__(self, stream, log_file):
+        self.stream = stream
+        self.log_file = log_file
+
+    def write(self, value: str) -> int:
+        self.stream.write(value)
+        self.log_file.write(value)
+        return len(value)
+
+    def flush(self) -> None:
+        self.stream.flush()
+        self.log_file.flush()
+
+    def isatty(self) -> bool:
+        return False
 
 
-def format_date(date: datetime) -> str:
-    return date.astimezone(TZ).strftime("%Y-%m-%d")
+class SyncLogger:
+    """Encapsulates file-backed logging with sys.stdout/stderr tee."""
+
+    def __init__(self, log_path: Path):
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._file_handle = log_path.open("a", encoding="utf-8")
+        self._original_stdout: TextIO | None = None
+        self._original_stderr: TextIO | None = None
+
+    def start(self) -> None:
+        timestamp = datetime.now(TZ).isoformat()
+        self._file_handle.write(f"\n===== sync log started {timestamp} =====\n")
+        self._file_handle.flush()
+        self._original_stdout = sys.stdout
+        self._original_stderr = sys.stderr
+        sys.stdout = TeeStream(self._original_stdout, self._file_handle)
+        sys.stderr = TeeStream(self._original_stderr, self._file_handle)
+
+    def close(self) -> None:
+        if self._original_stdout is not None:
+            sys.stdout = self._original_stdout
+        if self._original_stderr is not None:
+            sys.stderr = self._original_stderr
+        self._file_handle.close()
+
+    def log_detail(self, message: str) -> None:
+        self._file_handle.write(f"[{datetime.now(TZ).isoformat()}] {message}\n")
+        self._file_handle.flush()
 
 
-def load_json(file_path: Path):
-    return json.loads(file_path.read_text(encoding="utf-8"))
+def load_book_body_state(state_path: Path) -> dict:
+    if state_path.exists():
+        return load_json(state_path)
 
+    data_root = state_path.parent.parent.parent
+    if not data_root.exists():
+        return {}
 
-def write_json(file_path: Path, data) -> None:
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    candidates = sorted(
+        (
+            path
+            for path in data_root.glob("*/notion-sync/book-body-state.json")
+            if path != state_path and path.is_file()
+        ),
+        reverse=True,
+    )
+    for candidate in candidates:
+        try:
+            state = load_json(candidate)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(state.get("bookBodies"), dict):
+            return state
+    return {}
 
 
 if __name__ == "__main__":

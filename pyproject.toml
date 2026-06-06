@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "weread-sync"
+version = "0.1.0"
+description = "微信读书同步工具集：同步阅读数据到 Notion / Obsidian"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+png = ["Pillow"]
+
+[project.urls]
+Homepage = "https://github.com/mingo99/weread"
+
+[tool.setuptools.packages.find]
+where = ["scripts"]
+
+[tool.pytest.ini_options]
+python_files = ["test_*.py"]

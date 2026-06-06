@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import sys
@@ -10,16 +9,29 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
-ENDPOINT = "https://i.weread.qq.com/api/agent/gateway"
-SKILL_VERSION = "1.0.3"
-TZ = ZoneInfo("Asia/Shanghai")
+from weread_common import (
+    TZ,
+    WEREAD_ENDPOINT,
+    WEREAD_SKILL_VERSION,
+    WeReadClient,
+    build_shelf_groups_by_book_id,
+    clean_text,
+    escape_html,
+    escape_yaml,
+    format_date,
+    load_json,
+    load_optional_json,
+    load_reviews_from_raw,
+    number_or_zero,
+    total_note_count,
+    write_json,
+)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync WeRead notes into an Obsidian vault.")
-    parser.add_argument("obsidian_root", nargs="?", default="/Users/chengzi/Code/weread-note")
+    parser.add_argument("obsidian_root", nargs="?", default=os.environ.get("WEREAD_OBSIDIAN_ROOT", "/Users/chengzi/Code/weread-note"))
     parser.add_argument("--from-raw", dest="source_data_root", default="")
     args = parser.parse_args()
 
@@ -105,7 +117,7 @@ def main() -> int:
                 "totalNoteCount": total_note_count(notebook),
                 "shelfGroups": shelf_groups,
             })
-        except Exception as exc:
+        except (RuntimeError, OSError) as exc:
             summary["errors"].append({"bookId": book_id, "title": title, "message": str(exc)})
             print(f"  failed: {exc}", file=sys.stderr)
 
@@ -115,42 +127,6 @@ def main() -> int:
     if summary["errors"]:
         print(f"{len(summary['errors'])} books failed; see {data_root / 'summary.json'}")
     return 0
-
-
-class WeReadClient:
-    def __init__(self, api_key: str):
-        self.api_key = api_key
-
-    def api(self, api_name: str, params: dict | None = None) -> dict:
-        params = params or {}
-        payload = json.dumps({"api_name": api_name, **params, "skill_version": SKILL_VERSION}, ensure_ascii=False).encode("utf-8")
-        request = urllib.request.Request(
-            ENDPOINT,
-            data=payload,
-            method="POST",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                text = response.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"{api_name} HTTP {exc.code}: {text[:300]}") from exc
-
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"{api_name} returned non-JSON response: {text[:200]}") from exc
-
-        if data.get("upgrade_info"):
-            upgrade = data["upgrade_info"]
-            raise RuntimeError(f"skill upgrade required: {upgrade.get('message') or upgrade}")
-        if data.get("errcode") not in (None, 0):
-            raise RuntimeError(f"{api_name} errcode {data.get('errcode')}: {data.get('errmsg') or data.get('message') or 'unknown error'}")
-        return data
 
 
 def fetch_all_notebooks(client: WeReadClient, raw_root: Path) -> list[dict]:
@@ -193,7 +169,7 @@ def safe_api(client: WeReadClient, api_name: str, params: dict, raw_path: Path, 
         data = client.api(api_name, params)
         write_json(raw_path, data)
         return data
-    except Exception as exc:
+    except RuntimeError as exc:
         summary["errors"].append({"apiName": api_name, "params": params, "message": str(exc)})
         return None
 
@@ -225,29 +201,6 @@ def find_cached_shelf(workspace_root: Path) -> dict | None:
     return None
 
 
-def build_shelf_groups_by_book_id(shelf: dict | None) -> dict[str, list[str]]:
-    by_book_id: dict[str, list[str]] = {}
-    for archive in (shelf or {}).get("archive", []):
-        group_name = clean_text(archive.get("name", ""))
-        if not group_name:
-            continue
-        for book_id in archive.get("bookIds") or []:
-            by_book_id.setdefault(str(book_id), []).append(group_name)
-    return by_book_id
-
-
-def load_reviews_from_raw(source_raw_root: Path, book_id: str) -> list[dict]:
-    files = sorted(
-        source_raw_root.glob(f"reviews.{book_id}.page-*.json"),
-        key=lambda p: int(re.search(r"page-(\d+)", p.name).group(1)) if re.search(r"page-(\d+)", p.name) else 0,
-    )
-    reviews: list[dict] = []
-    for file_path in files:
-        data = load_json(file_path)
-        reviews.extend(data.get("reviews") or [])
-    return reviews
-
-
 def download_cover(obsidian_root: Path, book_id: str, cover_url: str | None) -> str:
     if not cover_url or not re.match(r"^https?://", cover_url):
         return ""
@@ -256,7 +209,7 @@ def download_cover(obsidian_root: Path, book_id: str, cover_url: str | None) -> 
         with urllib.request.urlopen(request, timeout=60) as response:
             content_type = response.headers.get("content-type", "")
             data = response.read()
-    except Exception:
+    except (urllib.error.URLError, OSError):
         return ""
     ext = "png" if "png" in content_type else "webp" if "webp" in content_type else "jpg"
     rel_path = f"assets/covers/{book_id}.{ext}"
@@ -425,21 +378,6 @@ Authentication uses `WEREAD_API_KEY` from the environment. The key is not writte
 """
 
 
-def total_note_count(notebook: dict) -> int:
-    return number_or_zero(notebook.get("reviewCount")) + number_or_zero(notebook.get("noteCount")) + number_or_zero(notebook.get("bookmarkCount"))
-
-
-def number_or_zero(value) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return 0
-
-
-def clean_text(value) -> str:
-    return str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-
-
 def blockquote(value) -> str:
     text = clean_text(value)
     if not text:
@@ -450,31 +388,6 @@ def blockquote(value) -> str:
 def safe_file_name(value) -> str:
     cleaned = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|#^\[\]]', " ", clean_text(value))).strip()
     return (cleaned or "Untitled")[:80]
-
-
-def escape_yaml(value) -> str:
-    return str(value).replace("\\", "\\\\").replace('"', '\\"')
-
-
-def escape_html(value) -> str:
-    return str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
-
-
-def format_date(date: datetime) -> str:
-    return date.astimezone(TZ).strftime("%Y-%m-%d")
-
-
-def load_json(file_path: Path):
-    return json.loads(file_path.read_text(encoding="utf-8"))
-
-
-def load_optional_json(file_path: Path):
-    return load_json(file_path) if file_path and file_path.exists() else None
-
-
-def write_json(file_path: Path, data) -> None:
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def weread_css() -> str:

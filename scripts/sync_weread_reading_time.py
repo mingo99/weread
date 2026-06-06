@@ -2,23 +2,31 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import re
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
-ENDPOINT = "https://i.weread.qq.com/api/agent/gateway"
-SKILL_VERSION = "1.0.3"
-TZ = ZoneInfo("Asia/Shanghai")
+from weread_common import (
+    TZ,
+    WEREAD_ENDPOINT,
+    WEREAD_SKILL_VERSION,
+    WeReadClient,
+    date_parts,
+    escape_html,
+    escape_yaml,
+    format_date,
+    format_duration,
+    heat_level,
+    load_json,
+    load_reading_bundle,
+    load_optional_json,
+    write_json,
+)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate WeRead reading-time dashboards for Obsidian.")
-    parser.add_argument("obsidian_root", nargs="?", default="/Users/chengzi/Code/weread-note")
+    parser.add_argument("obsidian_root", nargs="?", default=os.environ.get("WEREAD_OBSIDIAN_ROOT", "/Users/chengzi/Code/weread-note"))
     args = parser.parse_args()
 
     api_key = os.environ.get("WEREAD_API_KEY", "")
@@ -44,49 +52,12 @@ def main() -> int:
 
     client = WeReadClient(api_key)
     book_links = load_book_links(workspace_root, obsidian_root, run_date)
-    overall = cached_api(client, raw_root, "overall.json", "/readdata/detail", {"mode": "overall"})
-
-    years = sorted(
-        [{"year": date_parts(int(ts))["year"], "seconds": int(seconds or 0)} for ts, seconds in (overall.get("readTimes") or {}).items() if int(seconds or 0) > 0],
-        key=lambda item: item["year"],
-    )
-    year_data: dict[int, dict] = {}
-    month_data: dict[str, dict] = {}
-    day_data: dict[str, dict] = {}
-
-    for item in years:
-        year = item["year"]
-        annual = cached_api(
-            client,
-            raw_root,
-            f"annual-{year}.json",
-            "/readdata/detail",
-            {"mode": "annually", "baseTime": timestamp_for_date(f"{year}-01-02")},
-        )
-        year_data[year] = annual
-
-        for timestamp, seconds in (annual.get("readTimes") or {}).items():
-            if int(seconds or 0) <= 0:
-                continue
-            parts = date_parts(int(timestamp))
-            month_key = f"{parts['year']}-{parts['month']:02d}"
-            monthly = cached_api(
-                client,
-                raw_root,
-                f"monthly-{month_key}.json",
-                "/readdata/detail",
-                {"mode": "monthly", "baseTime": timestamp_for_date(f"{month_key}-02")},
-            )
-            month_data[month_key] = monthly
-
-        for timestamp, seconds in (annual.get("dailyReadTimes") or {}).items():
-            date = format_date(datetime.fromtimestamp(int(timestamp), TZ))
-            day_data[date] = {"date": date, "seconds": int(seconds or 0), "year": year, "month": date[:7]}
-
-    for month_key, monthly in month_data.items():
-        for timestamp, seconds in (monthly.get("readTimes") or {}).items():
-            date = format_date(datetime.fromtimestamp(int(timestamp), TZ))
-            day_data.setdefault(date, {"date": date, "seconds": int(seconds or 0), "year": int(date[:4]), "month": month_key})
+    reading_bundle = load_reading_bundle(client, raw_root)
+    overall = reading_bundle["overall"]
+    years = reading_bundle["years"]
+    year_data = reading_bundle["annual"]
+    month_data = reading_bundle["monthly"]
+    day_data = reading_bundle["days"]
 
     (dashboard_root / "阅读时间总览.md").write_text(render_overview(overall, years, year_data, month_data, day_data, book_links), encoding="utf-8")
 
@@ -113,42 +84,6 @@ def main() -> int:
     write_json(data_root / "summary.json", summary)
     print(f"Generated reading time dashboards in {dashboard_root}")
     return 0
-
-
-class WeReadClient:
-    def __init__(self, api_key: str):
-        self.api_key = api_key
-
-    def api(self, api_name: str, params: dict | None = None) -> dict:
-        payload = json.dumps({"api_name": api_name, **(params or {}), "skill_version": SKILL_VERSION}, ensure_ascii=False).encode("utf-8")
-        request = urllib.request.Request(
-            ENDPOINT,
-            data=payload,
-            method="POST",
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                text = response.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"{api_name} HTTP {exc.code}: {text[:300]}") from exc
-        data = json.loads(text)
-        if data.get("upgrade_info"):
-            upgrade = data["upgrade_info"]
-            raise RuntimeError(f"skill upgrade required: {upgrade.get('message') or upgrade}")
-        if data.get("errcode") not in (None, 0):
-            raise RuntimeError(f"{api_name} errcode {data.get('errcode')}: {data.get('errmsg') or data.get('message') or 'unknown error'}")
-        return data
-
-
-def cached_api(client: WeReadClient, raw_root: Path, file_name: str, api_name: str, params: dict) -> dict:
-    file_path = raw_root / file_name
-    if file_path.exists():
-        return load_json(file_path)
-    data = client.api(api_name, params)
-    write_json(file_path, data)
-    return data
 
 
 def render_overview(overall: dict, years: list[dict], year_data: dict[int, dict], month_data: dict[str, dict], day_data: dict[str, dict], book_links: dict[str, str]) -> str:
@@ -372,40 +307,6 @@ def with_frontmatter(title: str, extra: dict) -> list[str]:
     return lines
 
 
-def heat_level(seconds) -> int:
-    seconds = int(seconds or 0)
-    if seconds <= 0:
-        return 0
-    if seconds < 15 * 60:
-        return 1
-    if seconds < 45 * 60:
-        return 2
-    if seconds < 90 * 60:
-        return 3
-    return 4
-
-
-def timestamp_for_date(date: str) -> int:
-    return int(datetime.fromisoformat(f"{date}T00:00:00+08:00").timestamp())
-
-
-def date_parts(timestamp: int) -> dict[str, int]:
-    date = datetime.fromtimestamp(timestamp, TZ)
-    return {"year": date.year, "month": date.month, "day": date.day}
-
-
-def format_date(date: datetime) -> str:
-    return date.astimezone(TZ).strftime("%Y-%m-%d")
-
-
-def format_duration(value) -> str:
-    seconds = max(0, int(value or 0))
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    if hours:
-        return f"{hours}小时{minutes}分钟"
-    return f"{minutes}分钟"
-
 
 def wikilink(target: str, label: str) -> str:
     return f"[[{target}|{label}]]"
@@ -424,27 +325,6 @@ def internal_html_link(target: str, label: str = "", class_name: str = "internal
 
 def clean_cell(value) -> str:
     return str(value or "").replace("|", "｜").replace("\n", " ").strip()
-
-
-def escape_yaml(value) -> str:
-    return str(value).replace("\\", "\\\\").replace('"', '\\"')
-
-
-def escape_html(value) -> str:
-    return str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
-
-
-def load_json(file_path: Path):
-    return json.loads(file_path.read_text(encoding="utf-8"))
-
-
-def load_optional_json(file_path: Path):
-    return load_json(file_path) if file_path.exists() else None
-
-
-def write_json(file_path: Path, data) -> None:
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def reading_time_css() -> str:

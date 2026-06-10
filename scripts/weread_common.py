@@ -86,6 +86,18 @@ def date_from_timestamp(value) -> str:
     return format_date(datetime.fromtimestamp(seconds, TZ))
 
 
+def date_from_maybe_timestamp(value) -> str:
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ""
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return text
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T.+", text):
+            return text[:10]
+    return date_from_timestamp(value)
+
+
 # --- Formatting ---
 def format_duration(value) -> str:
     seconds = max(0, number_or_zero(value))
